@@ -11,7 +11,7 @@ Output layout (loaded at 0x2000:0000):
       wqkv[l]     ([i32 scale, u16 cols, u16 rows][int8 weights][u16 paras], para-padded)
       wo[l]       ([i32 scale, u16 cols, u16 rows][int8 weights][u16 paras], para-padded)
       rms_ffn[l]  ([64 * i32 weights][u16 paras], para-padded)
-      w13[l]      ([i32 scale, u16 cols, u16 rows][interleaved w1/w3 int8 weights][u16 paras], para-padded)
+      w13[l]      ([i32 scale, u16 cols, u16 rows][w1/w3 int8 weights][u16 paras], para-padded)
       w2[l]       ([i32 scale, u16 cols, u16 rows][int8 weights][u16 paras], para-padded)
   - rms_final_weight      ([64 * i32 weights][u16 paras], para-padded)
 """
@@ -136,8 +136,7 @@ def main():
     # Quantize full tensors identically to upstream (global per-tensor scale)
     wqkv_q, wqkv_s = quantize_q8(np.concatenate([wq, wk, wv], axis=1))
     wo_q,   wo_s   = quantize_q8(wo)
-    # Interleave (w1[i], w3[i]) rows so R_HB holds (gate[i], up[i]) pairs sequentially
-    w13_q,  w13_s  = quantize_q8(np.stack([w1, w3], axis=2).reshape(nl, 2 * hidden, dim))
+    w13_q,  w13_s  = quantize_q8(np.concatenate([w1, w3], axis=1))
     w2_q,   w2_s   = quantize_q8(w2)
 
     # Interleave (sin, cos) pairs for RoPE

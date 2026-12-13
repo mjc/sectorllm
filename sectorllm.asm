@@ -77,9 +77,9 @@ org 0x7c00
 entry:
     xchg sp, ax
 
-    ; Load stage 2 (2 sectors at 0x0000:0x7E00)
+    ; Load stage 2 (1 sector at 0x0000:0x7E00)
     mov bh, 0x7E
-    mov ax, 0x0202
+    mov ax, 0x0201
     mov cl, 2
     int 0x13
 
@@ -94,7 +94,7 @@ entry:
 
     ; Build DAP on the stack and load the model at 0x2000:0
     mov bp, MODEL_BASE
-    push 3                      ; start LBA = 3
+    push 2                      ; start LBA = 2
     push bp                     ; target segment = 0x2000
     push es                     ; target offset = 0x0000
     push 64                     ; sector count
@@ -227,9 +227,7 @@ start_inference:
     call set_att_cx
 .s_div:
     mov eax, [es:di]
-    cdq
-    ror eax, 16
-    xchg ax, dx
+    mul dword [fs:0]            ; edx:eax = exp << 16
     div esi
     stosd
     loop .s_div
@@ -262,14 +260,13 @@ start_inference:
 
     call do_rmsnorm_matmul      ; R_XB = rmsnorm(R_X), R_HB = w_w13 * R_XB
 
-    ; --- SiLU gating (inlined; interleaved (gate[i], up[i]) pairs in R_HB) ---
-    mov si, R_HB
-    mov di, si
+    ; --- SiLU gating (inlined) ---
+    mov di, R_HB
     push di
+    mov si, R_HB + HIDDEN * 4
     mov cl, HIDDEN
 .silu_lp:
-    es lodsd                    ; gate[i]
-    sar eax, 8
+    mov ax, [es:di+1]
     and al, 0xFC
     xchg ax, bx
     es lodsd                    ; up[i]
@@ -349,9 +346,10 @@ get_kv_ptr:
     mov cx, HEAD_DIM
     ret
 
-q16_acc_ebp:
-    call q16_shift
-    add ebp, eax
+set_att_cx:
+    mov di, R_ATT
+    mov cx, [es:CUR_POS]
+    inc cx
     ret
 
 %assign bootsector_size $ - $$
@@ -467,7 +465,7 @@ set_ds_token_emb:
     mov ds, ax
     xor si, si
     xor di, di
-    mov cx, DIM
+    mov cl, DIM
     ret
 
 
@@ -505,15 +503,13 @@ q16_shift:
     ret
 
 
-set_att_cx:
-    mov di, R_ATT
-    mov cx, [es:CUR_POS]
-    inc cx
+q16_acc_ebp:
+    call q16_shift
+    add ebp, eax
     ret
 
-
 ; Overlapped GDT descriptor + single 4GB flat data descriptor (entry 2, DPL=3)
-; gdt_desc limit = last 2 bytes of set_att_cx (41 C3 >= 0xC300 >= 23)
+; gdt_desc limit = last 2 bytes of q16_acc_ebp (C5 C3 >= 0xC300 >= 23)
 gdt_desc equ $ - 2
 gdt:
     dw gdt - 16
@@ -523,4 +519,4 @@ gdt:
 _code_end:
 %assign code_size _code_end - $$
 %warning The total code is code_size bytes.
-times 1536-($-$$) db 0
+times 1024-($-$$) db 0
