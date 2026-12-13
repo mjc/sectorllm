@@ -1,0 +1,4 @@
+# Added vs upstream: pin nixpkgs for the devenv.nix development shell.
+inputs:
+  nixpkgs:
+    url: github:NixOS/nixpkgs/nixos-unstable

@@ -1,160 +1,191 @@
-#!/usr/bin/env python3
-"""
-Output layout:
-  - exp_lut       (512  * 4 bytes) exp(-i/64) LUT for softmax
-  - silu_lut      (1024 * 4 bytes) silu(x) LUT for FFN gating
-  - weight tensors (int32 Q16.16 or int8 + global int32 scale)
-  - tokenizer     (per token: int32 score, null-terminated UTF-8 string)
+"""Pack stories260K.bin + tok512.bin into the flat binary consumed by sectorllm.asm.
+
+Changes vs upstream quantize.py:
+  - Removed the 32-byte header, Q16.16 conversion (SCALE=65536), paragraph
+    padding, and both 6 KB lookup tables (exp_lut, silu_lut); sectorllm.asm runs
+    in x87 float32/80-bit arithmetic and computes exp() with f2xm1/fscale.
+  - Placed RoPE freq_cis first at 0x10000 (FS:0x0000) in (sin, cos) order
+    (upstream stored (cos, sin) near the end of the file).
+  - Combined float32 token embeddings (256 B) and NUL-terminated 16-byte strings
+    into fixed 17-paragraph (272 B) slots at 0x14000 for O(1) lookup (upstream
+    stored a separate trailing tokenizer with scores that required linear scan).
+  - Swapped control tokens 0 (<unk>) and 1 (<s> BOS) and cleared control strings
+    0..2 to "" so BOS is token ID 0 (DX = 0 immediately after the disk load).
+  - Interleaved layer weights in exact forward execution order (rms_att, wqkv,
+    wo, rms_ffn, w13, w2, ending with rms_final and Q8 lm_head) for monotonic
+    flat GS:ESI streaming instead of per-tensor real-mode segments.
+  - Prefixed each Q8 matrix with [f32 scale, u8 cols, u16 rows] instead of a
+    trailing Q16.16 scale so matmul reads tensor scale and shape directly from
+    the stream (residual accumulation is determined purely in assembly).
+  - Writes via a temp file + os.replace with a 1024-sector cap matching the
+    boot sector's 16 * 64-sector disk load.
 """
 
-import os, struct
+import os
+import struct
+import tempfile
 import numpy as np
 
-MODELS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
-SRC_MODEL  = os.path.join(MODELS_DIR, "stories260K.bin")
-SRC_TOK    = os.path.join(MODELS_DIR, "tok512.bin")
-DST        = os.path.join(MODELS_DIR, "stories260K_int.bin")
+ROOT = os.path.dirname(os.path.abspath(__file__))
+SRC_MODEL = os.path.join(ROOT, "models/stories260K.bin")
+SRC_TOK   = os.path.join(ROOT, "models/tok512.bin")
+DST       = os.path.join(ROOT, "models/stories260K_int.bin")
+TOK_STR_BYTES = 16
 
-SCALE = 65536
-
-SKIP_QUANT = {
-    "token_embedding_table", "rms_att_weight", "rms_ffn_weight",
-    "rms_final_weight", "freq_cis",
-}
-
-def pad_to_paragraph(fout):
-    rem = fout.tell() % 16
-    if rem:
-        fout.write(b"\x00" * (16 - rem))
 
 def load_w(f, n):
-    return np.frombuffer(f.read(n * 4), dtype=np.float32).copy()
+    # Changed vs upstream: use np.fromfile directly instead of read()+frombuffer().copy().
+    return np.fromfile(f, dtype=np.float32, count=n)
 
-def make_exp_lut(n=512):
-    return np.round(np.exp(-np.arange(n) / 64.0) * SCALE).astype(np.int32)
 
-def make_silu_lut(n=1024):
-    x = np.arange(n) / 64.0 - 8.0
-    return np.round(x / (1.0 + np.exp(-x)) * SCALE).astype(np.int32)
+def quantize_q8(arr):
+    # Changed vs upstream write_q8: keep float32 absmax/127 scale (no Q16.16 SCALE)
+    # for direct x87 fmul in matmul.
+    mx = float(np.max(np.abs(arr)))
+    scale = np.float32(mx / 127.0)
+    q = np.clip(np.round(arr / scale), -127, 127).astype(np.int8)
+    return q, float(scale)
 
-def write_fixed(fout, w, name):
-    flat  = w.flatten().astype(np.float64)
-    fixed = np.round(flat * SCALE).astype(np.int32)
-    offset = fout.tell()
-    fout.write(fixed.tobytes())
-    pad_to_paragraph(fout)
-    print(f"  {name:<30}  i32  {fixed.size:>8}  "
-          f"range=[{flat.min():.4f}, {flat.max():.4f}]  "
-          f"@ 0x{0x20000 + offset:X}")
 
-def write_q8(fout, w, name):
-    flat = w.flatten().astype(np.float64)
-    amax = max(np.max(np.abs(flat)), 1e-9)  # avoid div-by-zero
-    q    = np.round(flat / amax * 127.0).clip(-127, 127).astype(np.int8)
-    scale_q = np.round(amax / 127.0 * SCALE).astype(np.int32)
-    offset = fout.tell()
-    fout.write(q.tobytes())
-    fout.write(struct.pack("<i", int(scale_q)))
-    pad_to_paragraph(fout)
-    err = float(np.max(np.abs(q.astype(np.float64) * amax / 127.0 - flat)))
-    print(f"  {name:<30}  Q8   {flat.size:>8}  err={err:.5f}  "
-          f"@ 0x{0x20000 + offset:X}")
+def write_q8_layer(fout, q_layer, scale, rows, cols):
+    # Changed vs upstream: prepend [f32 scale, u8 cols, u16 rows] before each
+    # layer's int8 payload (upstream appended one Q16.16 scale after all 5 layers
+    # and passed shape arguments in assembly registers).
+    data = q_layer.tobytes()
+    assert len(data) == rows * cols
+    assert cols < 256
+    fout.write(struct.pack("<fBH", scale, cols, rows))
+    fout.write(data)
 
-def write_tensor(fout, w, name):
-    (write_fixed if name in SKIP_QUANT else write_q8)(fout, w, name)
 
 def load_tokenizer(path):
+    # Changed vs upstream: discard unused BPE merge scores (only strings are needed
+    # for greedy generation output).
     tokens = []
     with open(path, "rb") as f:
         f.read(4)
         while chunk := f.read(8):
             if len(chunk) < 8:
                 break
-            score, slen = struct.unpack("<fi", chunk)
-            tokens.append((score, f.read(slen).decode("utf-8", errors="replace")))
+            _score, slen = struct.unpack("<fi", chunk)
+            tokens.append(f.read(slen).decode("utf-8", errors="replace"))
     return tokens
 
-def write_tokenizer(fout, tokens):
-    for score, s in tokens:
-        fout.write(struct.pack("<i", int(round(score * SCALE))))
-        fout.write(s.encode("utf-8") + b"\0")
-    print(f"  tokenizer: {len(tokens)} tokens")
 
 def main():
     with open(SRC_MODEL, "rb") as f:
         dim, hidden, nl, nh, nkv, vs, seq = struct.unpack("<7i", f.read(28))
     vocab = abs(vs)
+    expected = {"dim": 64, "hidden": 172, "layers": 5, "heads": 8,
+                "kv_heads": 4, "vocab": 512, "seq_len": 512}
+    actual = {"dim": dim, "hidden": hidden, "layers": nl, "heads": nh,
+              "kv_heads": nkv, "vocab": vocab, "seq_len": seq}
+    mismatches = [f"{name}={actual[name]} (expected {value})"
+                  for name, value in expected.items() if actual[name] != value]
+    if mismatches:
+        raise ValueError("Checkpoint geometry is incompatible with sectorllm.asm: "
+                         + ", ".join(mismatches))
     hd, kvd = dim // nh, nkv * (dim // nh)
-
-    # Detect weight tying: if file is small enough, output projection = embedding
-    weights_floats = (vocab*dim + nl*dim + nl*dim*(nh*hd) + nl*dim*kvd*2
-                      + nl*(nh*hd)*dim + nl*dim + nl*hidden*dim*2
-                      + nl*dim*hidden + dim + seq*(hd//2)*2)
-    shared = os.path.getsize(SRC_MODEL) <= 28 + weights_floats * 4
-
-    print(f"Model: dim={dim} hidden={hidden} layers={nl} heads={nh} "
-          f"kv={nkv} vocab={vocab} seq={seq} shared={shared}")
 
     tokens = load_tokenizer(SRC_TOK)
     assert len(tokens) == vocab, f"Tokenizer size mismatch: {len(tokens)} != {vocab}"
 
-    with open(SRC_MODEL, "rb") as fin, open(DST, "wb") as fout:
-        fin.read(28)  # skip header
-        fout.write(b"\x00" * 32) # Make space for our header
+    with open(SRC_MODEL, "rb") as fin:
+        fin.read(28)
+        token_emb = load_w(fin, vocab * dim).reshape(vocab, dim)
+        # Changed vs upstream: swap control tokens 0 (<unk>) and 1 (<s> BOS) so BOS
+        # is token ID 0 (DX = 0 from `les dx, [si + 4]` after disk load, saving 1 B).
+        token_emb[[0, 1]] = token_emb[[1, 0]]
+        rms_att   = load_w(fin, nl * dim).reshape(nl, dim)
+        wq        = load_w(fin, nl * dim * dim).reshape(nl, dim, dim)
+        wk        = load_w(fin, nl * dim * kvd).reshape(nl, kvd, dim)
+        wv        = load_w(fin, nl * dim * kvd).reshape(nl, kvd, dim)
+        wo        = load_w(fin, nl * (nh * hd) * dim).reshape(nl, dim, dim)
+        rms_ffn   = load_w(fin, nl * dim).reshape(nl, dim)
+        w1        = load_w(fin, nl * hidden * dim).reshape(nl, hidden, dim)
+        w2        = load_w(fin, nl * dim * hidden).reshape(nl, dim, hidden)
+        w3        = load_w(fin, nl * hidden * dim).reshape(nl, hidden, dim)
+        rms_final = load_w(fin, dim)
+        cos       = load_w(fin, seq * (hd // 2))
+        sin       = load_w(fin, seq * (hd // 2))
+        # A negative vocab header marks an untied checkpoint; its classifier follows
+        # the RoPE arrays. Tied checkpoints use token_emb directly.
+        classifier = load_w(fin, vocab * dim).reshape(vocab, dim) if vs < 0 else token_emb
 
-        print("Lookup tables:")
-        for lut, label in [(make_exp_lut(512), "exp_lut"), (make_silu_lut(1024), "silu_lut")]:
-            fout.write(lut.tobytes())
-            pad_to_paragraph(fout)
-            print(f"  {label}: {len(lut)} entries, {len(lut)*4} bytes")
+    # Changed vs upstream: control-token IDs 0 and 1 are swapped in both the
+    # embeddings and an untied classifier so the assembly's token remap is consistent.
+    if vs < 0:
+        classifier[[0, 1]] = classifier[[1, 0]]
 
-        print("Tensors:")
-        def blk(name, n): write_tensor(fout, load_w(fin, n), name)
+    # Changed vs upstream: emit Q8 tied embeddings or the checkpoint's separate
+    # classifier for lm_head, using the same int8 matmul path as layer weights.
+    emb_q,  emb_s  = quantize_q8(classifier)
+    wqkv_q, wqkv_s = quantize_q8(np.concatenate([wq, wk, wv], axis=1))
+    wo_q,   wo_s   = quantize_q8(wo)
+    w13_q,  w13_s  = quantize_q8(np.concatenate([w1, w3], axis=1))
+    w2_q,   w2_s   = quantize_q8(w2)
 
-        blk("token_embedding_table", vocab * dim)
-        blk("rms_att_weight", nl * dim)
+    # Changed vs upstream: store (sin, cos) instead of (cos, sin) to match x87 RoPE's
+    # stack order without an extra fxch.
+    freq = np.empty(len(cos) + len(sin), dtype="<f4")
+    freq[0::2], freq[1::2] = sin, cos
 
-        # Fuse Q, K, V projections into one matrix for a single matmul call
-        wq = load_w(fin, nl * dim * dim).reshape(nl, dim, dim)
-        wk = load_w(fin, nl * dim * kvd).reshape(nl, kvd, dim)
-        wv = load_w(fin, nl * dim * kvd).reshape(nl, kvd, dim)
-        write_tensor(fout, np.concatenate([wq, wk, wv], axis=1).flatten(), "wqkv")
+    # Changed vs upstream: write each run to its own temporary file and atomically
+    # replace DST only after conversion and the size check succeed.
+    fd, tmp_dst = tempfile.mkstemp(prefix=".stories260K_int.", suffix=".tmp",
+                                   dir=os.path.dirname(DST))
+    os.close(fd)
+    try:
+        with open(tmp_dst, "wb") as fout:
+            # 0x10000..0x13FFF: freq_cis (16 KB at FS:0x0000; no header or LUTs before it)
+            print(f"  {'freq_cis':<30}  f32  {len(freq):>8}  addr=0x{0x10000 + fout.tell():05X}")
+            fout.write(freq.tobytes())
+            assert fout.tell() == 0x4000
 
-        blk("wo", nl * (nh * hd) * dim)
-        blk("rms_ffn_weight", nl * dim)
+            # 0x14000..0x35FFF: 512 * 272 B (17 paragraphs/token: 256B f32 emb + 16B NUL str)
+            # Replaces upstream's separate Q16.16 token_embedding_table and trailing tokenizer.
+            print(f"  {'tok_table (emb+str)':<30}  blk  {vocab:>8}  addr=0x{0x10000 + fout.tell():05X}")
+            for idx, s in enumerate(tokens):
+                fout.write(token_emb[idx].astype("<f4").tobytes())
+                # Suppress printing for control tokens 0..2 (<unk>, <s>, </s>).
+                raw = b"" if idx <= 2 else s.encode("utf-8")
+                slot = raw + b"\x00"
+                assert len(slot) <= TOK_STR_BYTES, f"Token too long: {s!r}"
+                fout.write(slot + b"\x00" * (TOK_STR_BYTES - len(slot)))
+            assert fout.tell() == 0x26000
 
-        # Fuse gate and up projections for the FFN (SwiGLU)
-        w1 = load_w(fin, nl * hidden * dim).reshape(nl, hidden, dim)
-        blk("w2", nl * dim * hidden)
-        w3 = load_w(fin, nl * hidden * dim).reshape(nl, hidden, dim)
-        write_tensor(fout, np.concatenate([w1, w3], axis=1).flatten(), "w13")
+            # 0x36000..: layer-interleaved execution order (upstream grouped each tensor
+            # across all 5 layers together and needed per-layer segment offsets in ASM).
+            layers_addr = 0x10000 + fout.tell()
+            print(f"  {'layers[0..4]':<30}  blk  {nl:>8}  addr=0x{layers_addr:05X}")
+            for l in range(nl):
+                fout.write(rms_att[l].astype("<f4").tobytes())
+                write_q8_layer(fout, wqkv_q[l], wqkv_s, dim + 2 * kvd, dim)
+                write_q8_layer(fout, wo_q[l], wo_s, dim, dim)
+                fout.write(rms_ffn[l].astype("<f4").tobytes())
+                write_q8_layer(fout, w13_q[l], w13_s, 2 * hidden, dim)
+                write_q8_layer(fout, w2_q[l], w2_s, dim, hidden)
 
-        blk("rms_final_weight", dim)
+            # Trailing rms_final + Q8 lm_head immediately after layer 4's w2 so layer 4's
+            # final `matmul_rx_and_norm` computes the logits with zero extra dispatch code.
+            print(f"  {'rms_final':<30}  f32  {dim:>8}  addr=0x{0x10000 + fout.tell():05X}")
+            fout.write(rms_final.astype("<f4").tobytes())
 
-        # Interleave cos/sin for RoPE so apply_rope can use sequential loads
-        cos = load_w(fin, seq * (hd // 2))
-        sin = load_w(fin, seq * (hd // 2))
-        freq = np.empty(len(cos) + len(sin), dtype=np.float32)
-        freq[0::2], freq[1::2] = cos, sin
-        write_tensor(fout, freq, "freq_cis")
+            print(f"  {'lm_head (Q8)':<30}  q8   {emb_q.size:>8}  addr=0x{0x10000 + fout.tell():05X}")
+            write_q8_layer(fout, emb_q, emb_s, vocab, dim)
 
-        if not shared:
-            blk("wcls", vocab * dim)
+        size, orig = os.path.getsize(tmp_dst), os.path.getsize(SRC_MODEL)
+        sectors = (size + 511) // 512
+        print(f"\nOriginal: {orig//1024}KB  Output: {size//1024}KB  ({100*size//orig}% of original)")
+        print(f"Total Sectors to load: {sectors} (max 1024)")
+        # Guard against overflowing the boot sector's 16 * 64 = 1024-sector load (0x10000..0x8FFFF).
+        assert sectors <= 1024
+        os.replace(tmp_dst, DST)
+    except Exception:
+        if os.path.exists(tmp_dst):
+            os.remove(tmp_dst)
+        raise
 
-        print("Tokenizer:")
-        write_tokenizer(fout, tokens)
-
-    size, orig = os.path.getsize(DST), os.path.getsize(SRC_MODEL)
-
-    sectors = (size + 511) // 512
-    with open(DST, "r+b") as fout:
-        fout.seek(0)
-        # write header
-        fout.write(struct.pack("<8i", dim, hidden, nl, nh, nkv, vocab, seq, sectors))
-
-    print(f"\nOriginal: {orig//1024}KB  Output: {size//1024}KB  "
-          f"({100*size//orig}% of original)")
-    print(f"Total Sectors to load: {sectors}")
 
 if __name__ == "__main__":
     main()
