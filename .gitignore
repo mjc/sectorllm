@@ -4,3 +4,6 @@
 artifacts/
 models/
 __pycache__/
+.devenv*
+devenv.local.nix
+devenv.local.yaml
