@@ -149,8 +149,10 @@ start_inference:
 .rope_pair:
     call q16_load_mul_esdi      ; ebp = sin (SI+=4), eax = x0 * sin
     xchg eax, ebx               ; ebx = x0 * sin
-    mov eax, [es:di+4]          ; x1
-    call q16_mul_ebp            ; x1 * sin
+    push di
+    scasd
+    call q16_mul_esdi_ebp       ; x1 * sin
+    pop di
     push eax
     call q16_load_mul_esdi      ; ebp = cos (SI+=4), eax = x0 * cos
     pop edx                     ; edx = x1 * sin
@@ -182,7 +184,6 @@ start_inference:
     inc ah
     xchg ax, si                 ; SI = &Q[h]
     push bp
-    mov cl, HEAD_DIM
     xor ebp, ebp
 .dot_loop:
     movsx edx, byte [bx]
@@ -243,7 +244,6 @@ start_inference:
     mov dx, VC_SEG_END - (R_ATT / 2)
     call call_set_seg_1024_jmp_get_kv_offset
     pop edx
-    mov cl, HEAD_DIM
 .v_mac:
     movsx eax, byte [bx]
     inc bx
@@ -301,7 +301,8 @@ start_inference:
 .dot:
     lodsd
     imul dword [es:di]
-    call q16_acc_ebp
+    call q16_shift
+    add ebp, eax
     scasd
     loop .dot
 
@@ -361,6 +362,7 @@ get_kv_offset:
     imul ax, bp, 32
     inc ah
     mov si, ax
+    mov cl, HEAD_DIM
     ret
 
 _bootsector_end:
@@ -380,6 +382,20 @@ di_ratt_pos_count:
     inc cx
     ret
 
+q16_mul_esi:
+    imul esi
+    jmp short q16_shift
+q16_load_mul_esdi:
+    lodsd
+    xchg eax, ebp
+q16_mul_esdi_ebp:
+    mov eax, [es:di]
+q16_mul_ebp:
+    imul ebp
+q16_shift:
+    shrd eax, edx, 16
+    ret
+
 zero_di_do_rmsnorm:
     xor di, di
 do_rmsnorm:
@@ -393,7 +409,8 @@ rmsnorm:
 .sum:
     es lodsd
     imul eax
-    call q16_acc_ebp
+    call q16_shift
+    add ebp, eax
     loop .sum
 
     shr ebp, DIM_LOG
@@ -522,24 +539,6 @@ set_ds_token_emb:
     xor si, si
     xor di, di
     mov cl, DIM
-    ret
-
-q16_mul_esi:
-    imul esi
-    jmp short q16_shift
-q16_acc_ebp:
-    call q16_shift
-    add ebp, eax
-    ret
-q16_load_mul_esdi:
-    lodsd
-    xchg eax, ebp
-q16_mul_esdi_ebp:
-    mov eax, [es:di]
-q16_mul_ebp:
-    imul ebp
-q16_shift:
-    shrd eax, edx, 16
     ret
 
 _code_end:
