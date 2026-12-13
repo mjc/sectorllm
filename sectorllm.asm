@@ -111,16 +111,17 @@ entry:
     mov cr0, eax
 
     ; Build DAP on the stack and load the model at 0x2000:0
-    mov ax, 0x2000
+    ; AX is 0x0010 right after exiting pmode (CR0 low word)!
+    mov bp, 0x2000
     push 3                      ; start LBA = 3
-    push ax                     ; target segment = 0x2000
+    push bp                     ; target segment = 0x2000
     push es                     ; target offset = 0x0000
     push 64                     ; sector count
-    push 0x10                   ; DAP size
+    push ax                     ; DAP size = 0x0010
     mov si, sp
-    inc ax
-    inc ax
-    mov fs, ax                  ; FS = MODEL_BASE (0x2002)
+    inc bp
+    inc bp
+    mov fs, bp                  ; FS = MODEL_BASE (0x2002)
     mov cl, 12
 .load_model:
     mov ah, 0x42
@@ -167,19 +168,16 @@ start_inference:
     mov eax, [es:di+4]          ; x1
     call q16_mul_ebp            ; x1 * sin
     push eax
-    mov eax, [es:di]            ; x0
-    call q16_mul_ebp            ; x0 * sin
+    call q16_mul_esdi_ebp       ; x0 * sin
     xchg eax, ebx               ; ebx = x0 * sin
     lodsd                       ; eax = cos, SI += 4
     xchg eax, ebp               ; ebp = cos
     lodsd                       ; skip sin, SI += 4
-    mov eax, [es:di]            ; x0
-    call q16_mul_ebp            ; x0 * cos
+    call q16_mul_esdi_ebp       ; x0 * cos
     pop edx                     ; edx = x1 * sin
     sub eax, edx                ; new_x0 = x0*cos - x1*sin
     stosd                       ; [es:di] = new_x0, DI += 4
-    mov eax, [es:di]            ; x1
-    call q16_mul_ebp            ; x1 * cos
+    call q16_mul_esdi_ebp       ; x1 * cos
     add eax, ebx                ; new_x1 = x1*cos + x0*sin
     stosd                       ; [es:di] = new_x1, DI += 4
     loop .rope_pair
@@ -318,8 +316,8 @@ start_inference:
     mov ax, W_RMS_FINAL
     call zero_di_do_rmsnorm     ; R_X = rmsnorm(R_X, w_rms_final)
 
-    ; Greedy argmax over logits (511 down to 0)
-    mov bx, VOCAB - 1
+    ; Greedy argmax over logits (511 down to 0; BX is 0x0100 after final rmsnorm!)
+    dec bl                      ; BX = 0x01FF = VOCAB - 1
 .lm_loop:
     call set_ds_token_emb
     xor ebp, ebp
@@ -344,27 +342,41 @@ start_inference:
 
     mov bx, [es:di + R_BEST - R_MAX]
     cmp bx, 2
-    jbe .halt
+    jbe halt_loop
 
     ; --- Print token BX (inlined, preserves BX) ---
     push VOCAB_PTR
-    pop ds
     mov cx, bx
     xor si, si
-.pt_next:
-    lodsd                       ; skip int32 score
-    mov ah, 0x0E
-.pt_chr:
-    lodsb
-    test al, al
-    jmp short .pt_after_sig
+    jmp short pt_after_sig
+
+set_ds_token_emb:
+    imul ax, bx, 16
+    add ax, W_TOKEN_EMB
+    mov ds, ax
+    xor si, si
+    xor di, di
+    ret
+
+set_att_cx:
+    mov di, R_ATT
+    mov cx, [es:CUR_POS]
+    inc cx
+    ret
 
 %assign bootsector_size $ - $$
 %warning boot sector is bootsector_size bytes.
 times 510 - ($ - $$) db 0
 dw 0xAA55
 
-.pt_after_sig:
+pt_after_sig:
+    pop ds
+.pt_next:
+    lodsd                       ; skip int32 score
+    mov ah, 0x0E
+.pt_chr:
+    lodsb
+    test al, al
     jz .pt_end
     or cx, cx
     jnz .pt_chr
@@ -377,8 +389,8 @@ dw 0xAA55
     inc word [es:CUR_POS]
     pop cx
     dec cx
-    jnz .gen_loop
-.halt:
+    jnz start_inference.gen_loop
+halt_loop:
     jmp $
 
 
@@ -533,6 +545,8 @@ cache_kv:
     ret
 
 
+q16_mul_esdi_ebp:
+    mov eax, [es:di]
 q16_mul_ebp:
     imul ebp
 q16_shift:
@@ -546,24 +560,8 @@ q16_acc_ebp:
     ret
 
 
-set_ds_token_emb:
-    imul ax, bx, 16
-    add ax, W_TOKEN_EMB
-    mov ds, ax
-    xor si, si
-    xor di, di
-    ret
-
-
-set_att_cx:
-    mov di, R_ATT
-    mov cx, [es:CUR_POS]
-    inc cx
-    ret
-
-
 ; Overlapped GDT descriptor + single 4GB flat data descriptor (entry 2, DPL=3)
-; gdt_desc limit = last 2 bytes of set_att_cx (41 C3 >= 0xC300 >= 23)
+; gdt_desc limit = last 2 bytes of q16_acc_ebp (C5 C3 >= 0xC300 >= 23)
 gdt_desc equ $ - 2
 gdt:
     dw gdt - 16
