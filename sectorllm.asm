@@ -45,25 +45,19 @@ org 0x7c00
 entry:
     xchg sp, ax
 
-    ; Load stage 2 (1 sector at 0x0000:0x7E00)
-    mov bh, 0x7E
-    mov ax, 0x0201
-    mov cl, 2
-    int 0x13
-
     ; Enter unreal mode (GS = 4GB flat via GDT entry 2, DPL=3)
     lgdt [gdt_desc]
-    mov eax, cr0                ; 0x60000010 in QEMU/SeaBIOS
+    mov eax, cr0                ; 0x00000010 in QEMU/SeaBIOS
     inc ax                      ; PE = 1, selector 0x0011 (index 2, RPL=1)
     mov cr0, eax
     mov gs, ax
     dec ax                      ; PE = 0, AX = 0x0010
     mov cr0, eax
 
-    ; Build DAP on stack and load model from LBA 2
+    ; Build DAP on stack and load model from LBA 1 (right after this 512B boot sector!)
     mov bp, 0x2000
     mov fs, bp                  ; FS = 0x2000 (freq_cis at FS:0x0000)
-    push cx                     ; LBA = 2 (CX is still 0x0002 from stage-2 read!)
+    push 1                      ; LBA = 1
     push bp                     ; target segment = 0x2000
     push es                     ; target offset = 0x0000
     push DIM                    ; 64 sectors per read
@@ -77,10 +71,8 @@ entry:
 c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     loop .load
 
-    ; ES = 0x9000, DX = 0 (from final DAP segment:offset pair; DS is set at .pt_done)
+    ; ES = 0x9000, DX = 0 = BOS (control tokens 0 and 1 swapped; DS is set at .pt_done)
     les dx, [si + 4]
-
-    inc dx                      ; DX = BOS (1)
     push TOKEN_COUNT + 1        ; 1 BOS + 300 generated tokens
 
 .gen_loop:
@@ -109,7 +101,7 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
 
     mov esi, W_LAYERS
     mov byte [KV_PTR + 3], LAYERS ; KV_PTR = 0x05000000 -> 0x01000000 (80..16 MB)
-    call do_rmsnorm_matmul      ; Layer 0: R_XB = rmsnorm(R_X), [V, K, Q] -> 0x0200..0x03FF; DI = 0x0400
+    call do_rmsnorm_matmul      ; Layer 0: R_XB = rmsnorm(R_X), [Q, K, V] -> 0x0200..0x03FF; DI = 0x0400
 
 .layer:
     push esi                    ; save wo pointer
@@ -173,33 +165,26 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     call fld_gs_esi
     fmul st0, st1
     test dx, dx                 ; overwrite R_XB[h] on t=0, accumulate on t>0
-    jz .v_st
-    fadd dword [bx]
-.v_st:
-    fstp dword [bx]
-    add bx, 4
+    call fstp_add_di
     loop .v_mac
     fstp st0                    ; pop w
-    call next_kv_bx_cx          ; ESI += 96 -> &K[l][t+1][kvh]; BX = &R_XB[h], CL = 8
+    call next_kv_bx_cx          ; ESI += 96 -> &K[l][t+1][kvh]; BX = DI = &R_XB[h], CL = 8
     inc dx
     cmp dx, [CUR_POS]
     jbe .att_t
 
-    ; Normalize R_XB[h][0..7] by sum (BX = &R_XB[h], CL = 8 already!)
+    ; Normalize R_XB[h][0..7] by sum (BX = DI = &R_XB[h], CL = 8 already!)
 .v_div:
-    fld dword [bx]
-    fdiv st0, st1
-    fstp dword [bx]
-    add bx, 4
+    fld dword [di]
+    call fdiv_fstp_di
     loop .v_div
     fstp st0                    ; pop sum
 
     dec bp
     jns .att_h
 
-    ; WO + residual -> R_X, then FFN RMSNorm + W13 -> R_HB
+    ; WO + residual -> R_X, then FFN RMSNorm + W13 -> R_HB (BX is still 0x0100 = R_XB!)
     pop esi                     ; wo[l]
-    xor bl, bl                  ; BX: 0x0120 -> 0x0100 = R_XB!
     call matmul_rx_and_norm     ; R_X += wo * R_XB; R_HB = w13 * rmsnorm(R_X); BX = R_XB, ESI = w2[l]
 
     ; SiLU gating (BX: 0x0100 -> 0x0200 = R_HB, preserved for W2!)
@@ -215,12 +200,11 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     faddp
     fdivp
     fmul dword [di + HIDDEN * 4]
-    fstp dword [di]
-    scasd
+    call fstp_di
     loop .silu
 
     ; W2 + residual -> R_X, then next layer's RMSNorm + WQKV (or final RMSNorm + LM head on l=4!)
-    call matmul_rx_and_norm     ; l<4: [V,K,Q] DI=0x0400; l=4: logits DI=0x0A00, BX=0x0100
+    call matmul_rx_and_norm     ; l<4: [Q,K,V] DI=0x0400; l=4: logits DI=0x0A00, BX=0x0100
 
     dec byte [KV_PTR + 3]       ; 5 -> 4 -> 3 -> 2 -> 1 -> 0
     jnz .layer
@@ -246,7 +230,7 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     jmp .gen_loop
 
 
-; Pack matmul_rx_and_norm + do_rmsnorm_matmul + matmul + helpers cleanly to 510/510 B!
+; Helpers (entire engine fits inside the 512-byte boot sector!)
 matmul_rx_and_norm:
     xor di, di
     call matmul                 ; residual matmul into R_X; leaves DI = R_XB, ESI = next rms
@@ -265,9 +249,7 @@ do_rmsnorm_matmul:
 .norm:
     fldz                        ; 0.0 + w[i]*x[i] -> lets us share fld_gs_fmul_bx_add!
     call fld_gs_fmul_bx_add
-    fdiv st0, st1
-    fstp dword [di]
-    scasd
+    call fdiv_fstp_di
     loop .norm
     fstp st0
 matmul:
@@ -291,14 +273,21 @@ matmul:
     pop bx
     fmul st0, st1
     test dh, dh
-    jz .store
-    fadd dword [di]
-.store:
-    fstp dword [di]
-    scasd
+    call fstp_add_di
     dec bp
     jnz .row
     fstp st0
+    ret
+
+fstp_add_di:
+    jz fstp_di
+    fadd dword [di]
+    db 0x3D                     ; cmp ax, 0xF1D8: swallows `fdiv st0, st1` on fallthrough!
+fdiv_fstp_di:
+    fdiv st0, st1
+fstp_di:
+    fstp dword [di]
+    scasd
     ret
 
 next_kv_bx_cx:
@@ -306,6 +295,7 @@ next_kv_bx_cx:
 att_bx_cx:
     imul bx, bp, 32
     inc bh                      ; BX = R_XB + bp * 32
+    mov di, bx                  ; DI = R_XB + bp * 32
     mov cl, HEAD_DIM
     ret
 
@@ -334,16 +324,6 @@ fmul_bx_add:
 c_inv_sqrt8:
     dd 0x3eb504f3               ; 1 / sqrt(8)
 
-%assign bootsector_size $ - $$
-%warning boot sector is bootsector_size bytes.
-times 510 - ($ - $$) db 0
-dw 0xAA55
-
-
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; Stage 2                                                                    ;;
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-
 fld_gs_esi:
     fld dword [gs:esi]
     a32 gs lodsd
@@ -351,7 +331,7 @@ fld_gs_esi:
 
 ; Overlapped GDT descriptor + single 4GB flat data descriptor (entry 2, DPL=3)
 ; gdt_desc limit = last 2 bytes of fld_gs_esi (0xC3AD >= 23);
-; byte 7 (base[31:24]) = 0x00 from trailing Stage 2 zero padding.
+; byte 7 (base[31:24]) = 0x00 from byte 509 zero-pad before 0xAA55!
 gdt_desc equ $ - 2
 gdt:
     dw gdt - 16
@@ -359,6 +339,10 @@ gdt:
     db 0xF2, 0xCF
 
 _code_end:
+%assign bootsector_size $ - $$
 %assign code_size _code_end - $$
+%warning boot sector is bootsector_size bytes.
 %warning The total code is code_size bytes.
-times 1024 - ($ - $$) db 0
+times 509 - ($ - $$) db 0
+db 0                            ; GDT byte 7 (base[31:24] = 0x00)
+dw 0xAA55

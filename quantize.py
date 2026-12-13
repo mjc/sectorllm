@@ -52,6 +52,8 @@ def main():
     with open(SRC_MODEL, "rb") as fin:
         fin.read(28)
         token_emb = load_w(fin, vocab * dim).reshape(vocab, dim)
+        # Swap control tokens 0 (<unk>) and 1 (<s> BOS) so BOS is token ID 0 (DX = 0 after DAP load)
+        token_emb[[0, 1]] = token_emb[[1, 0]]
         rms_att   = load_w(fin, nl * dim).reshape(nl, dim)
         wq        = load_w(fin, nl * dim * dim).reshape(nl, dim, dim)
         wk        = load_w(fin, nl * dim * kvd).reshape(nl, kvd, dim)
