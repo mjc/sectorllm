@@ -30,41 +30,23 @@ org 0x7c00
 
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; Model layout                                                               ;;
+;; Model layout (loaded at 0x2000:0000 = FS:0000)                             ;;
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-%define MODEL_BASE 0x2002       ; Skip the header
+%define MODEL_BASE  0x2000
 
 ; Sizes in paragraphs
-%define P_LUT       0x180       ; 6144 bytes
-%define P_TOKEN_EMB (VOCAB * DIM * 4 / 16)
-%define P_RMS_ATT   (LAYERS * DIM * 4 / 16)
-%define P_WQKV_Q    (LAYERS * DIM * (DIM + 2*KV_DIM) / 16)
-%define P_WQKV_S    1
-%define P_WO_Q      (LAYERS * DIM * DIM / 16)
-%define P_WO_S      1
-%define P_RMS_FFN   (LAYERS * DIM * 4 / 16)
-%define P_W2_Q      (LAYERS * HIDDEN * DIM / 16)
-%define P_W2_S      1
-%define P_W13_Q     (LAYERS * DIM * 2 * HIDDEN / 16)
-%define P_W13_S     1
-%define P_RMS_FINAL (DIM * 4 / 16)
-%define P_FREQ      (SEQ * (HEAD_DIM/2) * 2 * 4 / 16)
+%define P_TOK       (VOCAB * 8 / 16)                    ; 0x0100 (FS:0x0000)
+%define P_EXP_LUT   (512 * 4 / 16)                      ; 0x0080 (FS:0x1000)
+%define P_SILU_LUT  (1024 * 4 / 16)                     ; 0x0100 (FS:0x1800)
+%define P_FREQ      (SEQ * (HEAD_DIM/2) * 2 * 4 / 16)   ; 0x0400
+%define P_TOKEN_EMB (VOCAB * DIM * 4 / 16)              ; 0x2000
+%define P_LAYER     (0x10 + 0x201 + 0x101 + 0x10 + 0x561 + 0x2B1)
 
 ; Dynamic Segments
-%define W_TOKEN_EMB (MODEL_BASE + P_LUT)
-%define W_RMS_ATT   (W_TOKEN_EMB + P_TOKEN_EMB)
-%define W_WQKV_Q    (W_RMS_ATT + P_RMS_ATT)
-%define W_WQKV_S    (W_WQKV_Q + P_WQKV_Q)
-%define W_WO_Q      (W_WQKV_S + P_WQKV_S)
-%define W_WO_S      (W_WO_Q + P_WO_Q)
-%define W_RMS_FFN   (W_WO_S + P_WO_S)
-%define W_W2_Q      (W_RMS_FFN + P_RMS_FFN)
-%define W_W2_S      (W_W2_Q + P_W2_Q)
-%define W_W13_Q     (W_W2_S + P_W2_S)
-%define W_W13_S     (W_W13_Q + P_W13_Q)
-%define W_RMS_FINAL (W_W13_S + P_W13_S)
-%define W_FREQ_CIS  (W_RMS_FINAL + P_RMS_FINAL)
-%define VOCAB_PTR   (W_FREQ_CIS + P_FREQ)
+%define W_FREQ_CIS  (MODEL_BASE + P_TOK + P_EXP_LUT + P_SILU_LUT)
+%define W_TOKEN_EMB (W_FREQ_CIS + P_FREQ)
+%define W_LAYERS    (W_TOKEN_EMB + P_TOKEN_EMB)
+%define W_RMS_FINAL (W_LAYERS + LAYERS * P_LAYER)
 
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -79,14 +61,14 @@ org 0x7c00
 ; Global State Variables
 %define R_MAX     0x0100    ; dword, overlaps dead R_XB during logits
 %define R_BEST    0x0104    ; word
-%define CUR_LAYER 0x07E6    ; word (-LAYERS*16 .. -16, steps by +16 to 0)
+%define W_PTR     0x07E6    ; word (current layer weight segment cursor)
 %define CUR_POS   0x07E8    ; word
 
 %define R_ATT     0x0800    ; FP16.16[SEQ], single head-local buffer (0x0800*32 == 0 mod 65536)
 
-; Cache Segments (added to CUR_LAYER low byte 0xB0..0xF0 -> 0x10..0x50 / 0x11..0x51)
-%define K_CACHE_SEG  0x60
-%define V_CACHE_SEG  0x61
+; KV cache bank offset added to W_PTR high byte (0x48, 0x53, 0x5E, 0x6A, 0x75)
+%define K_CACHE_SEG  0
+%define V_CACHE_SEG  1
 
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -107,21 +89,18 @@ entry:
     inc ax                      ; PE=1, selector 0x0011 (index 2, RPL=1)
     mov cr0, eax
     mov gs, ax
-    dec ax                      ; PE=0
+    dec ax                      ; PE=0, AX = 0x0010
     mov cr0, eax
 
     ; Build DAP on the stack and load the model at 0x2000:0
-    ; AX is 0x0010 right after exiting pmode (CR0 low word)!
-    mov bp, 0x2000
+    mov bp, MODEL_BASE
     push 3                      ; start LBA = 3
     push bp                     ; target segment = 0x2000
     push es                     ; target offset = 0x0000
     push 64                     ; sector count
     push ax                     ; DAP size = 0x0010
     mov si, sp
-    inc bp
-    inc bp
-    mov fs, bp                  ; FS = MODEL_BASE (0x2002)
+    mov fs, bp                  ; FS = MODEL_BASE (0x2000)
     mov cl, 12
 .load_model:
     mov ah, 0x42
@@ -143,17 +122,13 @@ start_inference:
     mov cx, DIM * 2
     rep movsw                   ; R_X = embedding[token], DI = R_XB, CX = 0
 
-    mov word [es:CUR_LAYER], -LAYERS * 16
+    mov word [es:W_PTR], W_LAYERS
 
 .layer:
-    mov ax, W_RMS_ATT + LAYERS * 16
     call do_rmsnorm             ; R_XB = rmsnorm(R_X), DI = R_XB, BX = R_QKV
-
-    mov ax, W_WQKV_S
-    mov cl, 0x20
     call do_matmul              ; R_QKV = w_wqkv * R_XB
 
-    ; --- Apply RoPE to Q and K in-place (inlined) ---
+    ; --- Apply RoPE to Q and K in-place (inlined, (sin, cos) pairs) ---
     mov di, R_QKV
     mov cl, HEADS + KV_HEADS
     imul si, [es:CUR_POS], 32
@@ -164,7 +139,8 @@ start_inference:
     push cx
     mov cl, 4
 .rope_pair:
-    mov ebp, [si+4]             ; ebp = sin
+    lodsd                       ; eax = sin, SI += 4
+    xchg eax, ebp               ; ebp = sin
     mov eax, [es:di+4]          ; x1
     call q16_mul_ebp            ; x1 * sin
     push eax
@@ -172,7 +148,6 @@ start_inference:
     xchg eax, ebx               ; ebx = x0 * sin
     lodsd                       ; eax = cos, SI += 4
     xchg eax, ebp               ; ebp = cos
-    lodsd                       ; skip sin, SI += 4
     call q16_mul_esdi_ebp       ; x0 * cos
     pop edx                     ; edx = x1 * sin
     sub eax, edx                ; new_x0 = x0*cos - x1*sin
@@ -236,7 +211,7 @@ start_inference:
     mov bx, 2044
     cmp bx, ax
     cmova bx, ax
-    mov eax, [fs:bx]
+    mov eax, [fs:bx + 0x1000]
     add esi, eax
     stosd
     pop eax
@@ -275,16 +250,10 @@ start_inference:
     cmp bp, HEADS
     jne .att_head               ; BX = R_XB2 (0x0200) after h=7!
 
-    mov ax, W_WO_S
-    mov cl, 0x10
     mov di, R_XB
     call do_matmul_add_rx       ; R_X += w_wo * R_XB, DI = R_XB
 
-    mov ax, W_RMS_FFN + LAYERS * 16
     call do_rmsnorm             ; R_XB = rmsnorm(R_X), DI = R_XB, BX = R_HB
-
-    mov ax, W_W13_S
-    mov cl, 0x56
     call do_matmul              ; R_HB = w_w13 * R_XB
 
     ; --- SiLU gating (inlined) ---
@@ -298,22 +267,19 @@ start_inference:
     and al, 0xFC
     xchg ax, bx
     es lodsd
-    imul dword [fs:bx + 0x1000]
+    imul dword [fs:bx + 0x2000]
     call q16_shift
     stosd
     loop .silu_lp
     xchg di, bx
     pop di
 
-    mov ax, W_W2_S
-    mov cl, 0x2B
     call do_matmul_add_rx       ; R_X += w_w2 * R_HB, DI = R_XB
 
-    add word [es:CUR_LAYER], 16
-    jnz .layer
+    cmp byte [es:W_PTR + 1], W_RMS_FINAL >> 8
+    jne .layer
 
-    ; Final normalization (CUR_LAYER == 0!)
-    mov ax, W_RMS_FINAL
+    ; Final normalization (W_PTR now points to W_RMS_FINAL!)
     call zero_di_do_rmsnorm     ; R_X = rmsnorm(R_X, w_rms_final)
 
     ; Greedy argmax over logits (511 down to 0; BX is 0x0100 after final rmsnorm!)
@@ -342,14 +308,28 @@ start_inference:
 
     mov bx, [es:di + R_BEST - R_MAX]
     cmp bx, 2
-    jbe halt_loop
+    jbe .halt
 
-    ; --- Print token BX (inlined, preserves BX) ---
-    push VOCAB_PTR
-    mov cx, bx
-    xor si, si
-    jmp short pt_after_sig
+    ; --- Print token BX from FS:0000 (8-byte fixed slots, preserves BX) ---
+    imul si, bx, 8
+    mov ah, 0x0E
+.pt_chr:
+    fs lodsb
+    test al, al
+    jz .pt_end
+    int 0x10
+    jmp .pt_chr
+.pt_end:
 
+    inc word [es:CUR_POS]
+    pop cx
+    dec cx
+    jnz .gen_loop
+.halt:
+    jmp $
+
+
+; Pack small subroutines into remaining boot-sector space up to 510 bytes:
 set_ds_token_emb:
     imul ax, bx, 16
     add ax, W_TOKEN_EMB
@@ -358,10 +338,17 @@ set_ds_token_emb:
     xor di, di
     ret
 
-set_att_cx:
-    mov di, R_ATT
-    mov cx, [es:CUR_POS]
-    inc cx
+q16_mul_esdi_ebp:
+    mov eax, [es:di]
+q16_mul_ebp:
+    imul ebp
+q16_shift:
+    shrd eax, edx, 16
+    ret
+
+q16_acc_ebp:
+    call q16_shift
+    add ebp, eax
     ret
 
 %assign bootsector_size $ - $$
@@ -369,36 +356,16 @@ set_att_cx:
 times 510 - ($ - $$) db 0
 dw 0xAA55
 
-pt_after_sig:
-    pop ds
-.pt_next:
-    lodsd                       ; skip int32 score
-    mov ah, 0x0E
-.pt_chr:
-    lodsb
-    test al, al
-    jz .pt_end
-    or cx, cx
-    jnz .pt_chr
-    int 0x10
-    jmp .pt_chr
-.pt_end:
-    dec cx
-    jns .pt_next
 
-    inc word [es:CUR_POS]
-    pop cx
-    dec cx
-    jnz start_inference.gen_loop
-halt_loop:
-    jmp $
-
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Stage 2                                                                    ;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 zero_di_do_rmsnorm:
     xor di, di
 do_rmsnorm:
-    add ax, [es:CUR_LAYER]
-    mov ds, ax
+    mov ds, [es:W_PTR]
+    add word [es:W_PTR], 16
 
 rmsnorm:
     xor ebp, ebp
@@ -451,18 +418,15 @@ rmsnorm:
 
 
 do_matmul:
-    mov ds, ax
+    mov ds, [es:W_PTR]
     xor si, si
-    mov ebp, [si]
-    imul dx, cx, 4
-    imul cx, [es:CUR_LAYER]
-    add ax, cx
-    mov ds, ax
-    xchg ax, dx
-    mov cx, DIM
-    cmp al, HIDDEN
-    jne matmul
+    lodsw                       ; paras
+    add [es:W_PTR], ax
+    lodsd                       ; scale
+    xchg eax, ebp
+    lodsw                       ; cols
     xchg ax, cx
+    lodsw                       ; rows
 
 matmul:
 .row:
@@ -508,7 +472,7 @@ vadd_rx:
 
 
 get_kv_ptr:
-    mov al, [es:CUR_LAYER]
+    mov al, [es:W_PTR + 1]
     add al, dl
     cbw
     shl eax, 16
@@ -528,9 +492,9 @@ cache_kv:
     shr di, 3
     mov si, R_QKV + DIM * 4
     xor bp, bp
-    mov dl, K_CACHE_SEG
+    xor dl, dl                  ; K_CACHE_SEG = 0
     call .one
-    inc dx
+    inc dx                      ; V_CACHE_SEG = 1
 .one:
     push si
     call get_kv_ptr
@@ -545,23 +509,15 @@ cache_kv:
     ret
 
 
-q16_mul_esdi_ebp:
-    mov eax, [es:di]
-q16_mul_ebp:
-    imul ebp
-q16_shift:
-    shrd eax, edx, 16
-    ret
-
-
-q16_acc_ebp:
-    call q16_shift
-    add ebp, eax
+set_att_cx:
+    mov di, R_ATT
+    mov cx, [es:CUR_POS]
+    inc cx
     ret
 
 
 ; Overlapped GDT descriptor + single 4GB flat data descriptor (entry 2, DPL=3)
-; gdt_desc limit = last 2 bytes of q16_acc_ebp (C5 C3 >= 0xC300 >= 23)
+; gdt_desc limit = last 2 bytes of set_att_cx (41 C3 >= 0xC300 >= 23)
 gdt_desc equ $ - 2
 gdt:
     dw gdt - 16
