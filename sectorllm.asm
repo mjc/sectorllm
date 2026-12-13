@@ -152,8 +152,10 @@ start_inference:
 .rope_pair:
     call q16_load_mul_esdi      ; ebp = sin (SI+=4), eax = x0 * sin
     xchg eax, ebx               ; ebx = x0 * sin
-    mov eax, [es:di+4]          ; x1
-    call q16_mul_ebp            ; x1 * sin
+    push di
+    scasd
+    call q16_mul_esdi_ebp       ; x1 * sin
+    pop di
     push eax
     call q16_load_mul_esdi      ; ebp = cos (SI+=4), eax = x0 * cos
     pop edx                     ; edx = x1 * sin
@@ -172,6 +174,7 @@ start_inference:
 
     ; --- Multi-head grouped-query attention (inlined) ---
     mov di, R_XB
+    push di
     mov cl, DIM * 2
     xor ax, ax
     rep stosw                   ; clear R_XB; BP is still 0 from cache_kv!
@@ -224,22 +227,19 @@ start_inference:
     pop eax
     loop .s_exp
 
-    call set_att_cx
-.s_div:
-    mov eax, [es:di]
-    mul dword [fs:0]            ; edx:eax = exp << 16
-    div esi
-    stosd
-    loop .s_div
-
-    ; 3. Weighted sum of V
+    ; 2b/3. Fused softmax division + weighted sum of V
     call set_att_cx
 .v_loop:
     push cx
+    mov eax, [es:di]
+    mul dword [fs:0]            ; edx:eax = exp << 16
+    div esi
+    push esi
+    push bp
+    push eax
     mov dx, (R_XB & 0xFF00) | V_CACHE_SEG
     call get_kv_ptr             ; ESI = V[t][kvh], BX = &R_XB[h], CX = HEAD_DIM
-    push bp
-    mov ebp, [es:di]
+    pop ebp
 .v_mac:
     a32 gs lodsd
     call q16_mul_ebp
@@ -247,6 +247,7 @@ start_inference:
     add bx, 4
     loop .v_mac
     pop bp
+    pop esi
     scasd
     pop cx
     loop .v_loop
@@ -255,7 +256,7 @@ start_inference:
     cmp bp, HEADS
     jne .att_head               ; BX = R_XB2 (0x0200) after h=7!
 
-    mov di, R_XB
+    pop di
     call do_matmul_add_rx       ; R_X += w_wo * R_XB, DI = R_XB
 
     call do_rmsnorm_matmul      ; R_XB = rmsnorm(R_X), R_HB = w_w13 * R_XB
@@ -346,11 +347,18 @@ get_kv_ptr:
     mov cx, HEAD_DIM
     ret
 
-set_att_cx:
-    mov di, R_ATT
-    mov cx, [es:CUR_POS]
-    inc cx
+q16_acc_ebp:
+    call q16_shift
+    add ebp, eax
     ret
+
+; Overlapped GDT descriptor + single 4GB flat data descriptor (entry 2, DPL=3)
+; gdt_desc limit = last 2 bytes of q16_acc_ebp (C5 C3 >= 0xC300 >= 23)
+gdt_desc equ $ - 2
+gdt:
+    dw gdt - 16
+    db 0, 0, 0
+    db 0xF2, 0xCF
 
 %assign bootsector_size $ - $$
 %warning boot sector is bootsector_size bytes.
@@ -361,6 +369,12 @@ dw 0xAA55
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Stage 2                                                                    ;;
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+set_att_cx:
+    mov di, R_ATT
+    mov cx, [es:CUR_POS]
+    inc cx
+    ret
 
 zero_di_do_rmsnorm:
     xor di, di
@@ -501,20 +515,6 @@ q16_mul_ebp:
 q16_shift:
     shrd eax, edx, 16
     ret
-
-
-q16_acc_ebp:
-    call q16_shift
-    add ebp, eax
-    ret
-
-; Overlapped GDT descriptor + single 4GB flat data descriptor (entry 2, DPL=3)
-; gdt_desc limit = last 2 bytes of q16_acc_ebp (C5 C3 >= 0xC300 >= 23)
-gdt_desc equ $ - 2
-gdt:
-    dw gdt - 16
-    db 0, 0, 0
-    db 0xF2, 0xCF
 
 _code_end:
 %assign code_size _code_end - $$
