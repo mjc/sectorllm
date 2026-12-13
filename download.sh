@@ -13,6 +13,14 @@ for FILE in stories260K.bin tok512.bin; do
     if [ -f "$DST" ]; then
         echo "Already exists: $DST"
     else
-        curl -L "$BASE_URL/$FILE" -o "$DST"
+        # Download privately and publish only a successful HTTP transfer; incomplete
+        # files must not make a later Make invocation skip the download.
+        tmp="$(mktemp "$MODELS_DIR/.${FILE}.XXXXXX")"
+        if curl --fail --location "$BASE_URL/$FILE" -o "$tmp"; then
+            mv -f "$tmp" "$DST"
+        else
+            rm -f "$tmp"
+            exit 1
+        fi
     fi
 done

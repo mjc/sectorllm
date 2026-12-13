@@ -68,8 +68,9 @@ org 0x7c00
 ;; Boot sector (entire 502-byte engine; upstream Stage 2 at 0x7E00 removed)   ;;
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 entry:
-    ; Changed vs upstream: dropped `cli`, `xor ax, ax`, segment zeroing, explicit
-    ; `mov sp, 0x7c00`, and Stage-2 INT 13h read. Relies on SeaBIOS entry state
+    ; Changed vs upstream: keeps `cli`/`sti` around unreal-mode setup because no
+    ; protected-mode IDT is installed; also drops `xor ax, ax`, segment zeroing,
+    ; explicit `mov sp, 0x7c00`, and the Stage-2 INT 13h read. Relies on SeaBIOS
     ; (DS=ES=0, CR0=0x10, AX=0xAA55, A20 enabled). Swapping SP with AX=0xAA55
     ; points the stack at zeroed RAM so upper DAP LBA words are already zero.
     xchg sp, ax
@@ -78,6 +79,7 @@ entry:
     ; with a 4 GB flat descriptor at GDT index 2 (DPL=3). Reuses CR0=0x00000010:
     ; `inc ax` sets PE=1 AND produces selector 0x0011 (index 2, RPL=1), then
     ; `dec ax` clears PE=0 AND leaves AX=0x0010 (exact DAP size byte) for below.
+    cli                         ; mask IRQs while CR0.PE is briefly set without a protected IDT
     lgdt [gdt_desc]
     mov eax, cr0                ; 0x00000010 in QEMU/SeaBIOS
     inc ax                      ; PE = 1, selector 0x0011 (index 2, RPL=1)
@@ -85,6 +87,7 @@ entry:
     mov gs, ax
     dec ax                      ; PE = 0, AX = 0x0010
     mov cr0, eax
+    sti                         ; BIOS disk services require interrupts after returning to real mode
 
     ; Changed vs upstream: eliminated the static 16-byte `dap` table by pushing
     ; the DAP onto the zeroed stack, and start at LBA 1 (immediately after this
@@ -151,12 +154,12 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
 
     ; Changed vs upstream: inlined `forward` and replaced per-layer segment offsets
     ; with a single monotonic GS:ESI cursor (`W_LAYERS`) and a 1-byte layer counter
-    ; in [KV_PTR + 3] (5..1) that simultaneously selects each layer's 16 MB KV bank.
+    ; in the high byte of a fully initialized KV_PTR that selects each layer's 16 MB bank.
     ; Layer 0's initial RMSNorm + WQKV runs before `.layer` so the bottom of `.layer`
     ; can unconditionally fuse W2 + next layer's RMSNorm + WQKV (or final RMSNorm +
     ; LM head on layer 4) in one call!
     mov esi, W_LAYERS
-    mov byte [KV_PTR + 3], LAYERS ; KV_PTR = 0x05000000 -> 0x01000000 (80..16 MB)
+    mov dword [KV_PTR], 0x05000000 ; initialize full cache pointer before layer 0
     call do_rmsnorm_matmul      ; Layer 0: R_XB = rmsnorm(R_X), [Q, K, V] -> 0x0200..0x03FF; DI = 0x0400
 
 .layer:

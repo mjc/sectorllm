@@ -23,11 +23,13 @@ Changes vs upstream quantize.py:
 
 import os
 import struct
+import tempfile
 import numpy as np
 
-SRC_MODEL = "models/stories260K.bin"
-SRC_TOK   = "models/tok512.bin"
-DST       = "models/stories260K_int.bin"
+ROOT = os.path.dirname(os.path.abspath(__file__))
+SRC_MODEL = os.path.join(ROOT, "models/stories260K.bin")
+SRC_TOK   = os.path.join(ROOT, "models/tok512.bin")
+DST       = os.path.join(ROOT, "models/stories260K_int.bin")
 TOK_STR_BYTES = 16
 
 
@@ -74,6 +76,15 @@ def main():
     with open(SRC_MODEL, "rb") as f:
         dim, hidden, nl, nh, nkv, vs, seq = struct.unpack("<7i", f.read(28))
     vocab = abs(vs)
+    expected = {"dim": 64, "hidden": 172, "layers": 5, "heads": 8,
+                "kv_heads": 4, "vocab": 512, "seq_len": 512}
+    actual = {"dim": dim, "hidden": hidden, "layers": nl, "heads": nh,
+              "kv_heads": nkv, "vocab": vocab, "seq_len": seq}
+    mismatches = [f"{name}={actual[name]} (expected {value})"
+                  for name, value in expected.items() if actual[name] != value]
+    if mismatches:
+        raise ValueError("Checkpoint geometry is incompatible with sectorllm.asm: "
+                         + ", ".join(mismatches))
     hd, kvd = dim // nh, nkv * (dim // nh)
 
     tokens = load_tokenizer(SRC_TOK)
@@ -97,10 +108,18 @@ def main():
         rms_final = load_w(fin, dim)
         cos       = load_w(fin, seq * (hd // 2))
         sin       = load_w(fin, seq * (hd // 2))
+        # A negative vocab header marks an untied checkpoint; its classifier follows
+        # the RoPE arrays. Tied checkpoints use token_emb directly.
+        classifier = load_w(fin, vocab * dim).reshape(vocab, dim) if vs < 0 else token_emb
 
-    # Changed vs upstream: also emit a Q8 copy of tied token_emb for lm_head so the
-    # output projection reuses the exact same int8 matmul path as all layer weights.
-    emb_q,  emb_s  = quantize_q8(token_emb)
+    # Changed vs upstream: control-token IDs 0 and 1 are swapped in both the
+    # embeddings and an untied classifier so the assembly's token remap is consistent.
+    if vs < 0:
+        classifier[[0, 1]] = classifier[[1, 0]]
+
+    # Changed vs upstream: emit Q8 tied embeddings or the checkpoint's separate
+    # classifier for lm_head, using the same int8 matmul path as layer weights.
+    emb_q,  emb_s  = quantize_q8(classifier)
     wqkv_q, wqkv_s = quantize_q8(np.concatenate([wq, wk, wv], axis=1))
     wo_q,   wo_s   = quantize_q8(wo)
     w13_q,  w13_s  = quantize_q8(np.concatenate([w1, w3], axis=1))
@@ -111,9 +130,11 @@ def main():
     freq = np.empty(len(cos) + len(sin), dtype="<f4")
     freq[0::2], freq[1::2] = sin, cos
 
-    # Changed vs upstream: write atomically via .tmp and clean up on failure so a
-    # failed run never leaves a truncated stories260K_int.bin for Make.
-    tmp_dst = DST + ".tmp"
+    # Changed vs upstream: write each run to its own temporary file and atomically
+    # replace DST only after conversion and the size check succeed.
+    fd, tmp_dst = tempfile.mkstemp(prefix=".stories260K_int.", suffix=".tmp",
+                                   dir=os.path.dirname(DST))
+    os.close(fd)
     try:
         with open(tmp_dst, "wb") as fout:
             # 0x10000..0x13FFF: freq_cis (16 KB at FS:0x0000; no header or LUTs before it)
