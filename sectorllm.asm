@@ -336,29 +336,28 @@ get_kv_ptr:
     mov al, [es:W_PTR + 1]
     add al, dl
     cbw
-    shl eax, 16
+    push ax
     imul bx, bp, 32
     mov bh, dh
     imul ax, bp, 16
     and al, 0x60
     imul cx, di, 32
     add ax, cx
-    xchg eax, esi
+    push ax
+    pop esi
     mov cx, HEAD_DIM
     ret
 
-q16_acc_ebp:
-    call q16_shift
-    add ebp, eax
+q16_load_mul_esdi:
+    lodsd
+    xchg eax, ebp
+q16_mul_esdi_ebp:
+    mov eax, [es:di]
+q16_mul_ebp:
+    imul ebp
+q16_shift:
+    shrd eax, edx, 16
     ret
-
-; Overlapped GDT descriptor + single 4GB flat data descriptor (entry 2, DPL=3)
-; gdt_desc limit = last 2 bytes of q16_acc_ebp (C5 C3 >= 0xC300 >= 23)
-gdt_desc equ $ - 2
-gdt:
-    dw gdt - 16
-    db 0, 0, 0
-    db 0xF2, 0xCF
 
 %assign bootsector_size $ - $$
 %warning boot sector is bootsector_size bytes.
@@ -473,16 +472,6 @@ matmul:
     jmp short advance_w_ptr
 
 
-set_ds_token_emb:
-    imul ax, bx, P_TOK_ENTRY
-    add ax, W_TOKEN_EMB
-    mov ds, ax
-    xor si, si
-    xor di, di
-    mov cl, DIM
-    ret
-
-
 cache_kv:
     xchg di, si
     shr di, 3
@@ -505,16 +494,27 @@ cache_kv:
     ret
 
 
-q16_load_mul_esdi:
-    lodsd
-    xchg eax, ebp
-q16_mul_esdi_ebp:
-    mov eax, [es:di]
-q16_mul_ebp:
-    imul ebp
-q16_shift:
-    shrd eax, edx, 16
+set_ds_token_emb:
+    imul ax, bx, P_TOK_ENTRY
+    add ax, W_TOKEN_EMB
+    mov ds, ax
+    xor si, si
+    xor di, di
+    mov cl, DIM
     ret
+
+q16_acc_ebp:
+    call q16_shift
+    add ebp, eax
+    ret
+
+; Overlapped GDT descriptor + single 4GB flat data descriptor (entry 2, DPL=3)
+; gdt_desc limit = last 2 bytes of q16_acc_ebp (C5 C3 >= 0xC300 >= 23)
+gdt_desc equ $ - 2
+gdt:
+    dw gdt - 16
+    db 0, 0, 0
+    db 0xF2, 0xCF
 
 _code_end:
 %assign code_size _code_end - $$
