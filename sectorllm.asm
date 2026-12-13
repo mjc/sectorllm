@@ -40,10 +40,10 @@ org 0x7c00
 %define R_XB        0x0100      ; float32[64]
 %define R_QKV       0x0200      ; Q=0x0200, K=0x0300, V=0x0380 (overlaps R_HB)
 %define R_HB        0x0200      ; float32[2*172]
-%define KV_PTR      0x07E4      ; dword KV layer base (0x00100000..0x00180000)
-%define CUR_POS     0x07E8      ; word (physical 0x807E8)
-%define R_TMP       0x07F0      ; word temp for int8->f32 fild
-%define R_ATT       0x0800      ; float32[512] (attention exp & LM logits)
+%define R_ATT       0x0800      ; float32[512] (attention exp)
+%define KV_PTR      0x1000      ; dword KV layer base (0x00500000..0x00100000)
+%define CUR_POS     0x1004      ; word (physical 0x81004)
+%define R_TMP       0x1008      ; word temp for int8->f32 fild
 
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -84,18 +84,17 @@ entry:
 c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     loop .load
 
-    ; DS = ES = 0x8000, BX = 0 (from final DAP segment:offset pair)
-    les bx, [si + 4]
+    ; DS = ES = 0x8000, DX = 0 (from final DAP segment:offset pair)
+    les dx, [si + 4]
     push es
     pop ds
 
-    inc bx                      ; BOS = 1
+    inc dx                      ; DX = BOS (1)
     push TOKEN_COUNT + 1        ; 1 BOS + 300 generated tokens
 
 .gen_loop:
-    ; Print token string at FS:0x4000 + BX*16 (tokens 0..2 are empty "")
-    imul si, bx, 16
-    push bx
+    ; Print token string at FS:0x4000 + DX*16 (tokens 0..2 are empty "")
+    imul si, dx, 16
     xor bx, bx                  ; BH = page 0
     mov ah, 0x0E
 .pt:
@@ -106,15 +105,14 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     int 0x10
     jmp short .pt
 .pt_done:
-    pop bx
     pop ax
     dec ax
     jz $
     push ax
 
-    ; Dequantize emb[BX] from FS:F_EMB_Q + BX*64 into R_X (DI: 0 -> R_XB)
+    ; Dequantize emb[DX] from FS:F_EMB_Q + DX*64 into R_X (DI: 0 -> R_XB)
     fld dword [fs:F_EMB_SCALE]
-    shl bx, 6
+    imul bx, dx, DIM
     xor di, di
     mov cl, DIM
 .emb:
@@ -128,7 +126,7 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     fstp st0                    ; DI == R_XB (0x0100)
 
     mov esi, W_LAYERS
-    mov byte [KV_PTR + 2], 0x10 ; KV_PTR = 0x00100000 (bytes 0,1,3 stay 0)
+    mov byte [KV_PTR + 2], 0x50 ; KV_PTR = 0x00500000 -> 0x00100000 (bytes 0,1,3 stay 0)
 
 .layer:
     call do_rmsnorm_matmul      ; R_XB = rmsnorm(R_X), R_QKV = wqkv * R_XB; ESI -> wo
@@ -182,7 +180,7 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     mov cl, DIM * 2
     rep stosw
 
-    xor bp, bp                  ; h = 0..7
+    mov bp, HEADS - 1           ; h = 7..0
 .att_h:
     ; 1. Fused QK dot + /sqrt(8) + exp + sum (no max pass needed in x87!)
     fldz                        ; st0 = sum = 0
@@ -199,18 +197,16 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     mov cx, HEAD_DIM
     fldz                        ; dot, sum
 .qk_d:
-    fld dword [gs:esi]
+    call fld_gs_esi
     fmul dword [bx]
     faddp
-    a32 gs lodsd
     add bx, 4
     loop .qk_d
     fmul dword [cs:c_inv_sqrt8]
     call f_exp                  ; exp(score), sum
     fadd st1, st0               ; sum += exp
     fstp dword [di]             ; R_ATT[t] = exp
-    scasd
-    add esi, 256 - 32           ; next token K[t+1][kvh]
+    call next_kv_t
     pop cx
     loop .qk_t
 
@@ -226,27 +222,24 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     mov bh, R_XB >> 8           ; BX = &R_XB[h]
     mov cx, HEAD_DIM
 .v_mac:
-    fld dword [gs:esi]
+    call fld_gs_esi
     fmul st0, st1
     fadd dword [bx]
     fstp dword [bx]
-    a32 gs lodsd
     add bx, 4
     loop .v_mac
     fstp st0                    ; pop prob
-    add esi, 256 - 32           ; next token V[t+1][kvh]
-    scasd
+    call next_kv_t
     pop cx
     loop .v_t
     fstp st0                    ; pop sum
 
-    inc bp
-    cmp bp, HEADS
-    jne .att_h
+    dec bp
+    jns .att_h
 
     ; WO + residual directly into R_X (DI = 0 -> matmul accumulates into R_X!)
     pop esi                     ; wo[l]
-    mov bx, R_XB
+    xor bl, bl                  ; BH is already R_XB >> 8 (1) from final head h=0!
     xor di, di
     call matmul                 ; R_X += wo * R_XB; DI = R_XB, ESI = rms_ffn[l]
 
@@ -275,18 +268,14 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     xor di, di
     call matmul                 ; R_X += w2 * R_HB; DI = R_XB, ESI = next layer
 
-    add byte [KV_PTR + 2], 2
-    cmp byte [KV_PTR + 2], 0x1A
-    jne .layer
+    sub byte [KV_PTR + 2], 0x10 ; 0x50 -> 0x40 -> 0x30 -> 0x20 -> 0x10 -> 0x00
+    jnz .layer
 
-    ; Final RMSNorm (ESI -> rms_final)
-    xor di, di
+    ; Final RMSNorm into R_XB (DI is already R_XB; leaves BX = R_XB, DI = 0x0200)
     call rmsnorm
 
-    ; LM head via matmul (all 512 logits -> R_ATT[0..511])
+    ; LM head via matmul (all 512 logits -> 0x0200..0x0A00, BX = R_XB, DI = 0x0200)
     mov esi, W_TOK_EMB
-    xor bx, bx                  ; R_X
-    mov di, R_ATT
     call matmul
 
     ; Greedy argmax backwards over R_ATT[511..0]
@@ -305,36 +294,13 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     jns .arg
     fstp st0
 
-    mov bx, dx
-    cmp bx, 2
+    cmp dx, 2
     jbe $
     inc word [CUR_POS]
     jmp .gen_loop
 
 
-; Pack hot helper into boot sector up to 510 bytes
-set_att_cx:
-    mov di, R_ATT
-    mov cx, [CUR_POS]
-    inc cx
-    ret
-
-%assign bootsector_size $ - $$
-%warning boot sector is bootsector_size bytes.
-times 510 - ($ - $$) db 0
-dw 0xAA55
-
-
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; Stage 2                                                                    ;;
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-
-fild_al:
-    cbw
-    mov [R_TMP], ax
-    fild word [R_TMP]
-    ret
-
+; Pack hot helpers + GDT into boot sector (509 B; byte 509 zero-pad = GDT byte 7)
 f_exp:
     fldl2e
     fmulp
@@ -347,6 +313,49 @@ f_exp:
     faddp
     fscale
     fstp st1
+    ret
+
+set_att_cx:
+    mov di, R_ATT
+    mov cx, [CUR_POS]
+    inc cx
+    ret
+
+fld_gs_esi:
+    fld dword [gs:esi]
+    a32 gs lodsd
+    ret
+
+c_inv_sqrt8:
+    dd 0x3eb504f3               ; 1 / sqrt(8)
+
+; Overlapped GDT descriptor + single 4GB flat data descriptor (entry 2, DPL=3)
+; gdt_desc limit = last 2 bytes of c_inv_sqrt8 (0x3EB5 >= 23)
+gdt_desc equ $ - 2
+gdt:
+    dw gdt - 16
+    db 0, 0, 0
+    db 0xF2, 0xCF
+
+%assign bootsector_size $ - $$
+%warning boot sector is bootsector_size bytes.
+times 510 - ($ - $$) db 0
+dw 0xAA55
+
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Stage 2                                                                    ;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+next_kv_t:
+    add esi, 256 - 32
+    scasd
+    ret
+
+fild_al:
+    cbw
+    mov [R_TMP], ax
+    fild word [R_TMP]
     ret
 
 rmsnorm:
@@ -366,9 +375,9 @@ rmsnorm:
 .norm:
     fld dword [bx]
     fdiv st0, st1
-    fmul dword [gs:esi]
+    call fld_gs_esi
+    fmulp
     fstp dword [di]
-    a32 gs lodsd
     scasd
     add bx, 4
     loop .norm
@@ -378,8 +387,7 @@ rmsnorm:
 do_rmsnorm_matmul:
     call rmsnorm
 matmul:
-    fld dword [gs:esi]          ; scale
-    a32 gs lodsd
+    call fld_gs_esi             ; scale
     a32 gs lodsw                ; cols
     xchg dx, ax
     a32 gs lodsw                ; rows
@@ -407,17 +415,6 @@ matmul:
     jnz .row
     fstp st0
     ret
-
-c_inv_sqrt8:
-    dd 0x3eb504f3               ; 1 / sqrt(8)
-
-; Overlapped GDT descriptor + single 4GB flat data descriptor (entry 2, DPL=3)
-; gdt_desc limit = last 2 bytes of c_inv_sqrt8 (0x3EB5 >= 23)
-gdt_desc equ $ - 2
-gdt:
-    dw gdt - 16
-    db 0, 0, 0
-    db 0xF2, 0xCF
 
 _code_end:
 %assign code_size _code_end - $$
