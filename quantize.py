@@ -5,7 +5,7 @@ import numpy as np
 SRC_MODEL = "models/stories260K.bin"
 SRC_TOK   = "models/tok512.bin"
 DST       = "models/stories260K_int.bin"
-TOK_SLOT_BYTES = 16
+TOK_STR_BYTES = 16
 
 
 def load_w(f, n):
@@ -19,10 +19,12 @@ def quantize_q8(arr):
     return q, float(scale)
 
 
-def write_q8_layer(fout, q_layer, scale, rows, cols):
+def write_q8_layer(fout, q_layer, scale, rows, cols, residual=False):
     data = q_layer.tobytes()
     assert len(data) == rows * cols
-    fout.write(struct.pack("<fHH", scale, cols, rows))
+    assert cols < 256
+    cols_hdr = cols | (0x0100 if residual else 0)
+    fout.write(struct.pack("<fHH", scale, cols_hdr, rows))
     fout.write(data)
 
 
@@ -64,7 +66,7 @@ def main():
         sin       = load_w(fin, seq * (hd // 2))
 
     emb_q,  emb_s  = quantize_q8(token_emb)
-    wqkv_q, wqkv_s = quantize_q8(np.concatenate([wq, wk, wv], axis=1))
+    wqkv_q, wqkv_s = quantize_q8(np.concatenate([wv, wk, wq], axis=1))
     wo_q,   wo_s   = quantize_q8(wo)
     w13_q,  w13_s  = quantize_q8(np.concatenate([w1, w3], axis=1))
     w2_q,   w2_s   = quantize_q8(w2)
@@ -73,43 +75,42 @@ def main():
     freq[0::2], freq[1::2] = sin, cos
 
     with open(DST, "wb") as fout:
-        # FS = 0x2000 (0x20000..0x2FFFF):
-        #   0x0000..0x3FFF: freq_cis (16 KB)
-        #   0x4000..0x5FFF: token_strings (8 KB, 16B NUL-terminated slots)
-        #   0x6000..0xE006: token_emb Q8 matmul block ([f32 scale][u8 64][u16 512][32KB int8])
+        # 0x20000..0x23FFF: freq_cis (16 KB, FS:0x0000)
         print(f"  {'freq_cis':<30}  f32  {len(freq):>8}  addr=0x{0x20000 + fout.tell():05X}")
         fout.write(freq.tobytes())
         assert fout.tell() == 0x4000
 
-        print(f"  {'token_strings':<30}  str  {len(tokens):>8}  addr=0x{0x20000 + fout.tell():05X}")
+        # 0x24000..0x45FFF: 512 * 272 B (17 paragraphs/token: 256B f32 emb + 16B NUL string)
+        print(f"  {'tok_table (emb+str)':<30}  blk  {vocab:>8}  addr=0x{0x20000 + fout.tell():05X}")
         for idx, s in enumerate(tokens):
+            fout.write(token_emb[idx].astype("<f4").tobytes())
             raw = b"" if idx <= 2 else s.encode("utf-8")
             slot = raw + b"\x00"
-            assert len(slot) <= TOK_SLOT_BYTES, f"Token too long: {s!r}"
-            fout.write(slot + b"\x00" * (TOK_SLOT_BYTES - len(slot)))
-        assert fout.tell() == 0x6000
-
-        print(f"  {'token_emb (Q8)':<30}  q8   {emb_q.size:>8}  addr=0x{0x20000 + fout.tell():05X}")
-        write_q8_layer(fout, emb_q, emb_s, vocab, dim)
+            assert len(slot) <= TOK_STR_BYTES, f"Token too long: {s!r}"
+            fout.write(slot + b"\x00" * (TOK_STR_BYTES - len(slot)))
+        assert fout.tell() == 0x26000
 
         layers_addr = 0x20000 + fout.tell()
         print(f"  {'layers[0..4]':<30}  blk  {nl:>8}  addr=0x{layers_addr:05X}")
         for l in range(nl):
             fout.write(rms_att[l].astype("<f4").tobytes())
             write_q8_layer(fout, wqkv_q[l], wqkv_s, dim + 2 * kvd, dim)
-            write_q8_layer(fout, wo_q[l], wo_s, dim, dim)
+            write_q8_layer(fout, wo_q[l], wo_s, dim, dim, residual=True)
             fout.write(rms_ffn[l].astype("<f4").tobytes())
             write_q8_layer(fout, w13_q[l], w13_s, 2 * hidden, dim)
-            write_q8_layer(fout, w2_q[l], w2_s, dim, hidden)
+            write_q8_layer(fout, w2_q[l], w2_s, dim, hidden, residual=True)
 
         print(f"  {'rms_final':<30}  f32  {dim:>8}  addr=0x{0x20000 + fout.tell():05X}")
         fout.write(rms_final.astype("<f4").tobytes())
 
+        print(f"  {'lm_head (Q8)':<30}  q8   {emb_q.size:>8}  addr=0x{0x20000 + fout.tell():05X}")
+        write_q8_layer(fout, emb_q, emb_s, vocab, dim)
+
     size, orig = os.path.getsize(DST), os.path.getsize(SRC_MODEL)
     sectors = (size + 511) // 512
     print(f"\nOriginal: {orig//1024}KB  Output: {size//1024}KB  ({100*size//orig}% of original)")
-    print(f"Total Sectors to load: {sectors} (max 768)")
-    assert sectors <= 768
+    print(f"Total Sectors to load: {sectors} (max 896)")
+    assert sectors <= 896
 
 
 if __name__ == "__main__":

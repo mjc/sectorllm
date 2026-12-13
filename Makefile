@@ -5,7 +5,7 @@ QEMU_TIMEOUT ?= 5
 QEMU_DONE_POLL_INTERVAL ?= 1
 QEMU_DONE_STABLE_SECONDS ?= 20
 QEMU_DONE_TIMEOUT ?= 300
-QEMU_CUR_POS_PHYS ?= $(shell cur="$$(sed -n 's/^[[:space:]]*%define[[:space:]]\+CUR_POS[[:space:]]\+\(0x[0-9A-Fa-f]\+\).*/\1/p' sectorllm.asm)"; [ -n "$$cur" ] && printf '0x%x' "$$(( $(or $(QEMU_SCRATCH_PHYS),0x80000) + $$cur ))")
+QEMU_CUR_POS_PHYS ?= $(shell cur="$$(sed -n 's/^[[:space:]]*%define[[:space:]]\+CUR_POS[[:space:]]\+\(0x[0-9A-Fa-f]\+\).*/\1/p' sectorllm.asm)"; [ -n "$$cur" ] && printf '0x%x' "$$(( $(or $(QEMU_SCRATCH_PHYS),0x90000) + $$cur ))")
 empty :=
 space := $(empty) $(empty)
 QEMU_EXPECT_GENERATED_TEXT ?= $(space)Once upon a time, there was a little girl named Lily. She loved to play outside in the park. One day, she saw a big, red ball. She wanted to play with it, butit was too high. She asked her mom, "What are you doing?" Her mom said, "I wantto play with your ball, but I will be careful."<0x0A>Lily was sad and didn't know what to do. She said, "I'm sorry, I didn't know what to do." Her mom said, "I'm sorry, Lily. I didn't know what to do."<0x0A>Lily was sad and didn't know what to do. She said, "I'm sorry, mom. I didn't know what to do. It's not anything to do."<0x0A>Lily was sad and didn't know what to do. She said, "I'm sorry, mom.I didn't know
