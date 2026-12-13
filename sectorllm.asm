@@ -104,11 +104,13 @@ org 0x7c00
 %define R_ATT     0x0800    ; FP16.16[TOKEN_COUNT*HEADS]
     
 
-; Cache Segments
-%define KC_SEG 0x0840
-%define KS_SEG 0x1C40
-%define VC_SEG 0x8600
-%define VS_SEG 0x9A00
+; Cache Segments (end-anchored for negative CUR_LAYER = -80..-16)
+%define KC_SEG     0x0840
+%define KC_SEG_END (KC_SEG + LAYERS * 0x400)
+%define KS_SEG_END (KC_SEG_END + LAYERS * 0x80)
+%define VC_SEG     0x8600
+%define VC_SEG_END (VC_SEG + LAYERS * 0x400)
+%define VS_SEG_END (VC_SEG_END + LAYERS * 0x80)
 
 ; Best for hot code
 %macro Q16_SHIFT_INLINE 0
@@ -164,37 +166,6 @@ start_inference:
     jmp .gen_loop
 
 
-; Inverse square root approximation
-; in  EBP: x (FP16.16)
-; out EBP: 1/sqrt(x) (FP16.16)
-; Clobbers: ecx
-inv_sqrt:
-    ; Initial guess from bit position: y ~= 2^((48-bsr(x))/2)
-    bsr ecx, ebp
-    neg cl
-    add cl, 48
-    shr cl, 1
-    xor eax, eax
-    bts eax, ecx                ; eax = (1<<ecx), initial y
-    mov cl, 5                   ; Should be good enough
-
-; Newton-Raphson: y = y * (3 - x*y^2) / 2
-.loop:
-    mov esi, eax                ; esi = y
-    mul eax                     ; edx:eax = y^2
-    call q16_shift              ; convert to FP16.16
-    mul ebp                     ; edx:eax = x*y^2
-    call q16_shift              ; convert to FP16.16
-    neg eax                     ; eax = -x*y^2
-    add eax, 3*65536            ; eax = 3 - x*y^2 (FP16.16)
-    mul esi
-    call q16_shift              ; eax = y*(3 - x*y^2) (FP16.16)
-    shr eax, 1                  ; / 2
-    loop .loop
-.done:
-    xchg eax, ebp
-    ret
-
 ; rmsnorm helper: sets up DS and BX before doing rmsnorm logic
 ; in AX:      weight segment base
 ; in ES:DI:   output buffer
@@ -213,22 +184,38 @@ rmsnorm:
     xor ebp, ebp                ; ebp = sum of squares accumulator
     mov cl, DIM
     xor si, si                  ; SI=0, points to ES:R_X
-    push si                     
+    push si
 
 ; 1. Compute sum of squares
 .sum:
     es lodsd                    ; eax = x[i], SI+=4
-    imul eax                    ; edx:eax = x[i]^2
-    call q16_shift              ; eax = x[i]^2 in FP16.16
+    call q16_sq                 ; eax = x[i]^2 in FP16.16
     add ebp, eax                ; ebp += x[i]^2
     loop .sum
 
 .eps:
     ; ss = (sum / DIM) + epsilon
     shr ebp, DIM_LOG            ; ebp = sum/DIM
-    inc bp ; epsilon
+    inc bp                      ; epsilon
 
-    call inv_sqrt               ; ebp = 1/sqrt(ss) in FP16.16
+    ; Inline Newton-Raphson inv_sqrt: y = y * (3 - x*y^2) / 2
+    bsr ecx, ebp
+    neg cl
+    add cl, 48
+    shr cl, 1
+    xor eax, eax
+    bts eax, ecx                ; eax = (1<<ecx), initial y
+    mov cl, 5
+.nr:
+    mov esi, eax                ; esi = y
+    call q16_sq                 ; eax = y^2 (FP16.16)
+    call q16_mul_ebp            ; eax = x*y^2 (FP16.16)
+    neg eax                     ; eax = -x*y^2
+    add eax, 3*65536            ; eax = 3 - x*y^2 (FP16.16)
+    call q16_mul_esi            ; eax = y*(3 - x*y^2) (FP16.16)
+    shr eax, 1                  ; / 2
+    loop .nr
+    xchg eax, ebp               ; ebp = 1/sqrt(ss) in FP16.16
 
     pop si                      ; restore SI to R_X
     mov cl, DIM
@@ -236,8 +223,7 @@ rmsnorm:
 ; 2. Normalize and apply weights
 .norm:
     es lodsd              ; eax = x[i], SI += 4
-    imul ebp              ; eax = x[i] * (1/sqrt(ss))
-    call q16_shift
+    call q16_mul_ebp      ; eax = x[i] * (1/sqrt(ss))
     imul dword [bx]       ; eax *= w[i]
     call q16_shift        ; eax = x[i] * w[i] / sqrt(ss)
     add bx, 4             ; advance weight pointer
@@ -248,29 +234,27 @@ rmsnorm:
     ret
 
 ; matmul helper:
-; in AX:   base_Q
-; in CL:   layer stride
-; in CH:   cols
-; in DX:   rows
+; in AX:   scale segment (= base_Q + LAYERS * stride)
+; in CL:   layer stride >> 4 (CH == 0)
 ; ES:DI: input vector
 ; ES:BX: output vector
 do_matmul:
-    push cx                    ; save cols while deriving layer segments
-    xor ch, ch
-    imul si, cx, LAYERS * 16   ; SI = scale segment delta = stride * layers
-    add si, ax                 ; SI = scale segment base
-    imul cx, [es:CUR_LAYER]    ; cx = layer * stride (paragraphs)
-    add ax, cx                 ; ax = weight base + layer*stride
-
-    ; Load single global scale from the scale segment for this layer
-    mov ds, si
+    push cx                    ; save stride>>4
+    mov ds, ax                 ; DS = scale segment
     xor si, si
     mov ebp, [si]              ; load scale for current layer
 
+    imul cx, [es:CUR_LAYER]    ; cx = (layer - LAYERS) * stride (paragraphs)
+    add ax, cx                 ; ax = base_Q + layer*stride
     mov ds, ax                 ; DS = this layer's int8 weight segment
-    pop cx
-    xchg ax, dx                 ; ax = rows
-    shr cx, 8                  ; cx = cols
+
+    pop ax                     ; ax = stride>>4
+    shl ax, 2                  ; ax = rows (or 0xC0 for W2)
+    mov cx, DIM                ; cx = cols = DIM
+    cmp al, 0xC0               ; W2 exception (stride>>4 = 0x30)
+    jne matmul
+    xchg ax, cx                ; ax = DIM (rows), cx = 0x00C0
+    mov cl, HIDDEN             ; cx = HIDDEN (cols)
 
 ; Multiply an int8 matrix by a FP16.16 vector
 ; in DS:SI:     int8 weight matrix (row-major)
@@ -303,8 +287,7 @@ matmul:
 
 ; dequantize: (acc * scale) >> 16
     xchg eax, ebx
-    imul ebp                    ; edx:eax = acc * scale
-    call q16_shift              ; eax = result in FP16.16
+    call q16_mul_ebp            ; eax = result in FP16.16
 
 ; Store result
     pop di                      ; output pointer
@@ -355,39 +338,29 @@ apply_rope:
     mov cl, 4                   ; 4 pairs per head
 
 .pair_loop:
-    ; Load sin and cos values
-    lodsd                       ; eax = cos, SI += 4
-    xchg eax, ebp               ; ebp = cos
-    lodsd                       ; eax = sin, SI += 4
-    xchg eax, ebx               ; ebx = sin
+    ; Load (x0, x1) into (EBP, EBX); DS:SI points to (cos, sin)
+    mov ebp, [es:di]            ; x0
+    mov ebx, [es:di+4]          ; x1
 
-    ; Rotate (x0, x1):
-    ;   new_x0 = x0*cos - x1*sin
-    ;   new_x1 = x0*sin + x1*cos
-    mov eax, [es:di+4]          ; x1
-    imul ebx                    ; x1*sin
-    call q16_shift
-    push eax                    ; stack = x1*sin
+    ; new_x0 = x0*cos - x1*sin
+    mov eax, [si+4]             ; sin
+    call q16_mul_ebx            ; x1*sin
+    push eax
+    lodsd                       ; cos, SI += 4
+    call q16_mul_ebp            ; x0*cos
+    pop edx
+    sub eax, edx                ; new_x0
+    stosd                       ; store new_x0, DI += 4
 
-    mov eax, [es:di]            ; x0
-    imul ebp                    ; x0 * cos
-    call q16_shift
-    pop edx                     ; edx = x1*sin
-    sub eax, edx                ; new_x0 = (x0*cos)-(x1*sin)
-    xchg [es:di], eax           ; store new_x0, recover old x0
-    imul ebx                    ; x0*sin
-    call q16_shift
-    push eax                    ; stack = x0*sin
-
-    mov eax, [es:di+4]          ; x1
-    imul ebp                    ; x1*cos
-    call q16_shift
-    pop edx                     ; edx = x0*sin
-    add eax, edx                ; eax = x0*sin+x1*cos
-
-    mov [es:di+4], eax          ; store new_x1
-
-    add di, 8                   ; advance to next (x0, x1) pair
+    ; new_x1 = x0*sin + x1*cos
+    mov eax, [si-4]             ; cos
+    call q16_mul_ebx            ; x1*cos
+    push eax
+    lodsd                       ; sin, SI += 4
+    call q16_mul_ebp            ; x0*sin
+    pop edx
+    add eax, edx                ; new_x1
+    stosd                       ; store new_x1, DI += 4
     loop .pair_loop
 
     pop cx
@@ -435,12 +408,12 @@ set_seg_128:
     ret
 
 quant_kv_cache:
-    mov ax, KC_SEG
+    mov ax, KC_SEG_END
     call .quant
-    mov ax, VC_SEG
+    mov ax, VC_SEG_END
  .quant:
     push ax
-    add ah, 0x14
+    add ax, LAYERS * 0x80
     push ax
     mov cl, KV_DIM
     push si
@@ -474,7 +447,18 @@ get_att_ptr:
     add si, dx             ; SI = &R_ATT[h][t]
     ret
 
-; It is slower to always call this function but it saves two bytes each time!
+; Fixed-point Q16.16 multiply + shift helpers
+q16_sq:
+    imul eax
+    jmp short q16_shift
+q16_mul_esi:
+    imul esi
+    jmp short q16_shift
+q16_mul_ebx:
+    imul ebx
+    jmp short q16_shift
+q16_mul_ebp:
+    imul ebp
 q16_shift:
     shrd eax, edx, 16
     ret
@@ -505,35 +489,6 @@ quant_cache_q_lp_tail:
     loop quant_cache.q_lp
     ret
 
-silu_gate_q16_tail:
-    call q16_shift              ; shift back to FP16.16
-    stosd                       ; gate[i] = res, DI += 4
-
-silu_gate_loop_tail:
-    loop silu_gate.lp
-
-silu_gate_tail:
-    xchg di, bx
-    pop di
-    ret
-
-set_ds_token_emb:
-    imul ax, bx, 16
-    add ax, W_TOKEN_EMB
-    jmp set_ds_token_emb_tail
-
-_bootsector_end:
-%assign bootsector_size _bootsector_end - $$
-%warning boot sector is bootsector_size bytes.
-times 510 - ($ - $$) db 0
-dw 0xAA55
-
-
-
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; Sector 1 and 2                                                             ;;
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-
 ; SiLU gating: out[i] = silu(gate[i]) * up[i]
 ; where silu(x) = x * sigmoid(x), looked up from a precomputed table
 silu_gate:
@@ -552,7 +507,29 @@ silu_gate:
     ; Multiply by up[i] and store in gate[i]
     es lodsd                    ; eax = up[i]
     imul dword [fs:bx]          ; eax = up[i] * silu(gate[i])
-    jmp silu_gate_q16_tail
+    call q16_shift              ; shift back to FP16.16
+    stosd                       ; gate[i] = res, DI += 4
+    loop .lp
+    xchg di, bx
+    pop di
+    ret
+
+_bootsector_end:
+%assign bootsector_size _bootsector_end - $$
+%warning boot sector is bootsector_size bytes.
+times 510 - ($ - $$) db 0
+dw 0xAA55
+
+
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Sector 1 and 2                                                             ;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+set_ds_token_emb:
+    imul ax, bx, 16
+    add ax, W_TOKEN_EMB
+    jmp set_ds_token_emb_tail
 
 quant_cache:
     ; Find max absolute value
@@ -598,19 +575,18 @@ forward:
     mov cl, DIM * 2             ; dword
     rep movsw                   ; R_X = embedding[token]
 
-    mov [es:CUR_LAYER], cx      ; cx is 0
+    mov word [es:CUR_LAYER], -LAYERS * 16
 
 .layer:
     ; Normalize input before attention
-    mov ax, W_RMS_ATT
+    mov ax, W_RMS_ATT + LAYERS * 16
     call do_rmsnorm             ; R_XB = rmsnorm(R_X, w_rms_att[layer])
 
 
 
     ; Project normalized input to Q, K, V simultaneously
-    mov ax, W_WQKV_Q
-    mov cx, (DIM << 8) | 0x20
-    mov dx, DIM + 2*KV_DIM      ; rows = Q+K+V
+    mov ax, W_WQKV_S
+    mov cl, 0x20
     call do_matmul              ; R_QKV = [Q | K | V] = w_wqkv * R_XB
 
 
@@ -628,9 +604,8 @@ forward:
     call attention              ; R_XB = attention(Q, KC, VC)
 
     ; Project attention output back to DIM
-    mov ax, W_WO_Q
-    mov cx, (DIM << 8) | 0x10
-    mov dx, DIM
+    mov ax, W_WO_S
+    mov cl, 0x10
     mov di, R_XB
     mov bh, R_XB2 >> 8
     call do_matmul              ; R_XB2 = w_wo * R_XB
@@ -641,34 +616,31 @@ forward:
     ; FFN
 
     ; Normalize before FFN
-    mov ax, W_RMS_FFN
+    mov ax, W_RMS_FFN + LAYERS * 16
     call do_rmsnorm             ; R_XB = rmsnorm(R_X, w_rms_ffn[layer])
 
     ; Project up to hidden dim
-    mov ax, W_W13_Q
-    mov cx, (DIM << 8) | 0x56
-    mov dx, 2*HIDDEN
+    mov ax, W_W13_S
+    mov cl, 0x56
     call do_matmul              ; R_HB = [gate | up] = w_w13 * R_XB
 
     ; Apply SiLU gating
     call silu_gate
 
     ; Project back down to DIM
-    mov ax, W_W2_Q
-    mov cx, (HIDDEN << 8) | (P_W2_Q_L >> 4)
-    mov dx, DIM
+    mov ax, W_W2_S
+    mov cl, P_W2_Q_L >> 4
     call do_matmul              ; R_XB = w_w2 * R_HB
 
     ; Residual connection
     call vadd_rx                ; R_X + R_XB
 
     ; Go to next layer
-    add byte [es:CUR_LAYER], 16
-    cmp byte [es:CUR_LAYER], LAYERS * 16
-    jl .layer
+    add word [es:CUR_LAYER], 16
+    jnz .layer
 
-    ; Final normalization
-    mov ax, W_RMS_FINAL - LAYERS * 16
+    ; Final normalization (CUR_LAYER == 0)
+    mov ax, W_RMS_FINAL
     call zero_di_do_rmsnorm     ; R_X = rmsnorm(R_X, w_rms_final)
 
     ; Compute logits and pick best token (use greedy argmax)
@@ -713,6 +685,10 @@ forward:
 ; Reads Q from R_QKV, K/V from the quantized KV cache.
 ; Output is written into R_XB (one HEAD_DIM slice per head).
 attention:
+    mov di, R_XB
+    xor ax, ax
+    mov cl, DIM * 2
+    rep stosw                   ; zero out R_XB
     mov bp, HEADS-1             ; bp = h (head index, HEADS-1..0)
 .head_loop:
 
@@ -724,7 +700,7 @@ attention:
     push cx                     ; save token counter
 
     ; load K vector for token T, KV head kvh = h/2
-    mov dx, KC_SEG
+    mov dx, KC_SEG_END
     call call_set_seg_1024_jmp_get_kv_offset ; DS = K cache, BX = offset of K[t][kvh]
 
     ; Load Q vector for head h
@@ -753,18 +729,16 @@ attention:
     call get_att_ptr            ; SI = &R_ATT[h][t], DX = t * 4
     push si
     push dx
-    mov dx, KS_SEG
+    mov dx, KS_SEG_END
     call set_seg_128            ; DS = K scale cache for this layer
     pop si
     mov esi, [si]               ; esi = scale_kt
 
-    imul esi
-    call q16_shift              ; eax = dot * scale_kt
+    call q16_mul_esi            ; eax = dot * scale_kt
 
     ; multiply by 1/sqrt(HEAD_DIM) ~= 23170
     mov si, 23170
-    imul esi
-    call q16_shift              ; eax = a_t (attention score, FP16.16)
+    call q16_mul_esi            ; eax = a_t (attention score, FP16.16)
 
     ; store score in R_ATT[h][t]
     pop si
@@ -798,13 +772,11 @@ attention:
 .s_exp:
     push eax                    ; save max
     sub eax, [es:di]            ; diff = max - x
-    shr eax, 10                 ; scale down for LUT index, diff / 64
-    cmp ax, 511                 ; clamp to LUT range
-    jle .s_ok
-    mov ax, 511
-.s_ok:
-    xchg ax, bx
-    shl bx, 2                   ; bx = index * 4
+    shr eax, 8                  ; byte offset into exp_lut
+    and al, 0xFC
+    mov bx, 0x7FC
+    cmp ax, bx
+    cmovb bx, ax
     mov eax, [fs:bx]            ; eax = exp_lut[diff]
     add esi, eax                ; sum += exp
     stosd                       ; replace score with exp, DI += 4
@@ -816,28 +788,19 @@ attention:
     pop di
 .s_div:
     mov eax, [es:di]
-    movzx edx, word [es:di+2]   ; edx:eax = exp value as FP32.16
-    shl eax, 16
+    mul dword [fs:0]            ; edx:eax = exp value << 16 (exp_lut[0] == 65536)
     div esi                     ; eax = exp / sum (FP16.16)
     stosd                       ; store probability, DI += 4
     loop .s_div
     ; 3. Weighted sum of V
     ; out[h] = sum over t of (attention[h][t] * V[t])
 .agg:
-    ; Clear r_xb[h] before accumulating
-    imul ax, bp, 32             ; h * 32
-    mov ah, R_XB >> 8
-    xchg ax, di
-    xor ax, ax
-    mov cl, HEAD_DIM * 2
-    rep stosw                   ; zero out R_XB[h]
-
     call zero_di_jmp_get_pos_count ; DI = t
 .v_loop:
     push cx
 
     ; Load V vector for token t, KV head kvh = h/2
-    mov dx, VC_SEG
+    mov dx, VC_SEG_END
     call call_set_seg_1024_jmp_get_kv_offset ; DS = V cache, BX = offset of V[t][kvh]
 
     ; a_t = R_ATT[h][t]
@@ -847,7 +810,7 @@ attention:
     ; Dequantize V: multiply a_t by V scale for token t
     push ds
     push dx
-    mov dx, VS_SEG
+    mov dx, VS_SEG_END
     call set_seg_128            ; DS = V scale cache for this layer
     pop si                      ; t * 4 from get_att_ptr
     imul dword [si]             ; multiply by scale_vt
