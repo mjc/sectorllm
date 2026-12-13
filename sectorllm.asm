@@ -35,15 +35,15 @@ org 0x7c00
 %define MODEL_BASE  0x2000
 
 ; Sizes in paragraphs
-%define P_TOK       (VOCAB * 8 / 16)                    ; 0x0100 (FS:0x0000)
-%define P_EXP_LUT   (512 * 4 / 16)                      ; 0x0080 (FS:0x1000)
-%define P_SILU_LUT  (1024 * 4 / 16)                     ; 0x0100 (FS:0x1800)
+%define P_EXP_LUT   (512 * 4 / 16)                      ; 0x0080 (FS:0x0000)
+%define P_SILU_LUT  (1024 * 4 / 16)                     ; 0x0100 (FS:0x0800)
 %define P_FREQ      (SEQ * (HEAD_DIM/2) * 2 * 4 / 16)   ; 0x0400
-%define P_TOKEN_EMB (VOCAB * DIM * 4 / 16)              ; 0x2000
-%define P_LAYER     (0x10 + 0x201 + 0x101 + 0x10 + 0x561 + 0x2B1)
+%define P_TOK_ENTRY 17                                  ; 256B emb + 16B [u16 len][str]
+%define P_TOKEN_EMB (VOCAB * P_TOK_ENTRY)               ; 0x2200
+%define P_LAYER     (0x11 + 0x201 + 0x101 + 0x11 + 0x561 + 0x2B1)
 
 ; Dynamic Segments
-%define W_FREQ_CIS  (MODEL_BASE + P_TOK + P_EXP_LUT + P_SILU_LUT)
+%define W_FREQ_CIS  (MODEL_BASE + P_EXP_LUT + P_SILU_LUT)
 %define W_TOKEN_EMB (W_FREQ_CIS + P_FREQ)
 %define W_LAYERS    (W_TOKEN_EMB + P_TOKEN_EMB)
 %define W_RMS_FINAL (W_LAYERS + LAYERS * P_LAYER)
@@ -66,7 +66,7 @@ org 0x7c00
 
 %define R_ATT     0x0800    ; FP16.16[SEQ], single head-local buffer (0x0800*32 == 0 mod 65536)
 
-; KV cache bank offset added to W_PTR high byte (0x48, 0x53, 0x5E, 0x6A, 0x75)
+; KV cache bank offset added to W_PTR high byte (0x49, 0x54, 0x5F, 0x6A, 0x75)
 %define K_CACHE_SEG  0
 %define V_CACHE_SEG  1
 
@@ -113,20 +113,31 @@ entry:
 
 start_inference:
     inc bx                      ; BOS = 1
-    mov cx, TOKEN_COUNT
+    push TOKEN_COUNT + 1        ; 1 BOS + 300 generated tokens
 .gen_loop:
-    push cx
-
-    ; --- Forward pass (inlined) ---
+    ; Load embedding[BX] into R_X, leaving SI = 256 pointing at [u16 len][chars]
     call set_ds_token_emb
-    mov cx, DIM * 2
-    rep movsw                   ; R_X = embedding[token], DI = R_XB, CX = 0
+    rep movsd                   ; R_X = embedding[BX], SI = 256, DI = R_XB, CX = 0
+
+    ; Print token BX (BOS has len=0 so it is skipped)
+    lodsw                       ; AX = len
+    xchg ax, cx                 ; CX = len
+    jcxz .pt_done
+    mov ah, 0x0E
+.pt_chr:
+    lodsb
+    int 0x10
+    loop .pt_chr
+.pt_done:
+    pop ax
+    dec ax
+    jz $                        ; halt after printing TOKEN_COUNT-th token (CUR_POS == 300)
+    push ax
 
     mov word [es:W_PTR], W_LAYERS
 
 .layer:
-    call do_rmsnorm             ; R_XB = rmsnorm(R_X), DI = R_XB, BX = R_QKV
-    call do_matmul              ; R_QKV = w_wqkv * R_XB
+    call do_rmsnorm_matmul      ; R_XB = rmsnorm(R_X), R_QKV = w_wqkv * R_XB
 
     ; --- Apply RoPE to Q and K in-place (inlined, (sin, cos) pairs) ---
     mov di, R_QKV
@@ -139,16 +150,12 @@ start_inference:
     push cx
     mov cl, 4
 .rope_pair:
-    lodsd                       ; eax = sin, SI += 4
-    xchg eax, ebp               ; ebp = sin
+    call q16_load_mul_esdi      ; ebp = sin (SI+=4), eax = x0 * sin
+    xchg eax, ebx               ; ebx = x0 * sin
     mov eax, [es:di+4]          ; x1
     call q16_mul_ebp            ; x1 * sin
     push eax
-    call q16_mul_esdi_ebp       ; x0 * sin
-    xchg eax, ebx               ; ebx = x0 * sin
-    lodsd                       ; eax = cos, SI += 4
-    xchg eax, ebp               ; ebp = cos
-    call q16_mul_esdi_ebp       ; x0 * cos
+    call q16_load_mul_esdi      ; ebp = cos (SI+=4), eax = x0 * cos
     pop edx                     ; edx = x1 * sin
     sub eax, edx                ; new_x0 = x0*cos - x1*sin
     stosd                       ; [es:di] = new_x0, DI += 4
@@ -211,7 +218,7 @@ start_inference:
     mov bx, 2044
     cmp bx, ax
     cmova bx, ax
-    mov eax, [fs:bx + 0x1000]
+    mov eax, [fs:bx]
     add esi, eax
     stosd
     pop eax
@@ -253,21 +260,20 @@ start_inference:
     mov di, R_XB
     call do_matmul_add_rx       ; R_X += w_wo * R_XB, DI = R_XB
 
-    call do_rmsnorm             ; R_XB = rmsnorm(R_X), DI = R_XB, BX = R_HB
-    call do_matmul              ; R_HB = w_w13 * R_XB
+    call do_rmsnorm_matmul      ; R_XB = rmsnorm(R_X), R_HB = w_w13 * R_XB
 
-    ; --- SiLU gating (inlined) ---
-    mov di, R_HB
+    ; --- SiLU gating (inlined; interleaved (gate[i], up[i]) pairs in R_HB) ---
+    mov si, R_HB
+    mov di, si
     push di
-    mov si, R_HB + HIDDEN * 4
     mov cl, HIDDEN
 .silu_lp:
-    mov eax, [es:di]
+    es lodsd                    ; gate[i]
     sar eax, 8
     and al, 0xFC
     xchg ax, bx
-    es lodsd
-    imul dword [fs:bx + 0x2000]
+    es lodsd                    ; up[i]
+    imul dword [fs:bx + 0x1000]
     call q16_shift
     stosd
     loop .silu_lp
@@ -285,9 +291,8 @@ start_inference:
     ; Greedy argmax over logits (511 down to 0; BX is 0x0100 after final rmsnorm!)
     dec bl                      ; BX = 0x01FF = VOCAB - 1
 .lm_loop:
-    call set_ds_token_emb
+    call set_ds_token_emb       ; DS = token[BX], SI = 0, DI = 0, CX = DIM
     xor ebp, ebp
-    mov cl, DIM
 .dot:
     lodsd
     imul dword [es:di]
@@ -308,42 +313,40 @@ start_inference:
 
     mov bx, [es:di + R_BEST - R_MAX]
     cmp bx, 2
-    jbe .halt
-
-    ; --- Print token BX from FS:0000 (8-byte fixed slots, preserves BX) ---
-    imul si, bx, 8
-    mov ah, 0x0E
-.pt_chr:
-    fs lodsb
-    test al, al
-    jz .pt_end
-    int 0x10
-    jmp .pt_chr
-.pt_end:
+    jbe $
 
     inc word [es:CUR_POS]
-    pop cx
-    dec cx
-    jnz .gen_loop
-.halt:
-    jmp $
+    jmp .gen_loop
 
 
-; Pack small subroutines into remaining boot-sector space up to 510 bytes:
-set_ds_token_emb:
-    imul ax, bx, 16
-    add ax, W_TOKEN_EMB
-    mov ds, ax
-    xor si, si
+; Pack subroutines into remaining boot-sector space up to 510 bytes (exact 510/510):
+do_matmul_add_rx:
+    call do_matmul
+vadd_rx:
+    dec bh
+    xchg si, bx
     xor di, di
+    mov cl, DIM
+.lp:
+    es lodsd
+    add [es:di], eax
+    scasd
+    loop .lp
     ret
 
-q16_mul_esdi_ebp:
-    mov eax, [es:di]
-q16_mul_ebp:
-    imul ebp
-q16_shift:
-    shrd eax, edx, 16
+get_kv_ptr:
+    mov al, [es:W_PTR + 1]
+    add al, dl
+    cbw
+    shl eax, 16
+    imul bx, bp, 32
+    mov bh, dh
+    imul ax, bp, 16
+    and al, 0x60
+    imul cx, di, 32
+    add ax, cx
+    xchg eax, esi
+    mov cx, HEAD_DIM
     ret
 
 q16_acc_ebp:
@@ -365,7 +368,6 @@ zero_di_do_rmsnorm:
     xor di, di
 do_rmsnorm:
     mov ds, [es:W_PTR]
-    add word [es:W_PTR], 16
 
 rmsnorm:
     xor ebp, ebp
@@ -414,14 +416,17 @@ rmsnorm:
     loop .norm
     mov bx, di
     mov di, si
+advance_w_ptr:
+    lodsw                       ; trailing uint16 paras
+    add [es:W_PTR], ax
     ret
 
 
+do_rmsnorm_matmul:
+    call do_rmsnorm
 do_matmul:
     mov ds, [es:W_PTR]
     xor si, si
-    lodsw                       ; paras
-    add [es:W_PTR], ax
     lodsd                       ; scale
     xchg eax, ebp
     lodsw                       ; cols
@@ -453,37 +458,16 @@ matmul:
     pop ax
     dec ax
     jnz .row
-    ret
+    jmp short advance_w_ptr
 
 
-do_matmul_add_rx:
-    call do_matmul
-vadd_rx:
-    dec bh
-    xchg si, bx
+set_ds_token_emb:
+    imul ax, bx, P_TOK_ENTRY
+    add ax, W_TOKEN_EMB
+    mov ds, ax
+    xor si, si
     xor di, di
-    mov cl, DIM
-.lp:
-    es lodsd
-    add [es:di], eax
-    scasd
-    loop .lp
-    ret
-
-
-get_kv_ptr:
-    mov al, [es:W_PTR + 1]
-    add al, dl
-    cbw
-    shl eax, 16
-    imul bx, bp, 32
-    mov bh, dh
-    imul ax, bp, 16
-    and al, 0x60
-    imul cx, di, 32
-    add ax, cx
-    xchg eax, esi
-    mov cx, HEAD_DIM
+    mov cx, DIM
     ret
 
 
@@ -506,6 +490,18 @@ cache_kv:
     mov [gs:ebx], eax
     add bx, 4
     loop .lp
+    ret
+
+
+q16_load_mul_esdi:
+    lodsd
+    xchg eax, ebp
+q16_mul_esdi_ebp:
+    mov eax, [es:di]
+q16_mul_ebp:
+    imul ebp
+q16_shift:
+    shrd eax, edx, 16
     ret
 
 

@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """
 Output layout (loaded at 0x2000:0000):
-  - tokenizer             (512 * 8 bytes, NUL-terminated fixed-width slots) @ FS:0x0000
-  - exp_lut               (512 * 4 bytes, exp(-i/64) Q16.16)                @ FS:0x1000
-  - silu_lut              (1024 * 4 bytes, silu(x) Q16.16)                  @ FS:0x1800
+  - exp_lut               (512 * 4 bytes, exp(-i/64) Q16.16)   @ FS:0x0000
+  - silu_lut              (1024 * 4 bytes, silu(x) Q16.16)     @ FS:0x0800
   - freq_cis              (512 * 8 * 4 bytes, interleaved sin/cos Q16.16)
-  - token_embedding_table (512 * 64 * 4 bytes, Q16.16)
+  - token_table           (512 * 272 bytes = 17 paras/token:
+                            [64 * i32 embedding][u16 len, UTF-8 chars, zero-padded to 16B])
   - layers[0..4] in execution order:
-      rms_att[l]  (64 * 4 bytes, Q16.16)
-      wqkv[l]     ([u16 paras, i32 scale, u16 cols, u16 rows][int8 weights], para-padded)
-      wo[l]       ([u16 paras, i32 scale, u16 cols, u16 rows][int8 weights], para-padded)
-      rms_ffn[l]  (64 * 4 bytes, Q16.16)
-      w13[l]      ([u16 paras, i32 scale, u16 cols, u16 rows][int8 weights], para-padded)
-      w2[l]       ([u16 paras, i32 scale, u16 cols, u16 rows][int8 weights], para-padded)
-  - rms_final_weight      (64 * 4 bytes, Q16.16)
+      rms_att[l]  ([64 * i32 weights][u16 paras], para-padded)
+      wqkv[l]     ([i32 scale, u16 cols, u16 rows][int8 weights][u16 paras], para-padded)
+      wo[l]       ([i32 scale, u16 cols, u16 rows][int8 weights][u16 paras], para-padded)
+      rms_ffn[l]  ([64 * i32 weights][u16 paras], para-padded)
+      w13[l]      ([i32 scale, u16 cols, u16 rows][interleaved w1/w3 int8 weights][u16 paras], para-padded)
+      w2[l]       ([i32 scale, u16 cols, u16 rows][int8 weights][u16 paras], para-padded)
+  - rms_final_weight      ([64 * i32 weights][u16 paras], para-padded)
 """
 
 import os, struct
@@ -25,7 +25,7 @@ SRC_TOK    = os.path.join(MODELS_DIR, "tok512.bin")
 DST        = os.path.join(MODELS_DIR, "stories260K_int.bin")
 
 SCALE = 65536
-TOK_SLOT_BYTES = 8
+TOK_SLOT_BYTES = 16
 
 def pad_to_paragraph(fout):
     rem = fout.tell() % 16
@@ -59,14 +59,40 @@ def write_fixed(fout, w, name):
     pad_to_paragraph(fout)
     print(f"  {name:<30}  i32  {fixed.size:>8}  seg=0x{0x2000 + offset // 16:04X}")
 
+def write_token_table(fout, emb, tokens):
+    offset = fout.tell()
+    fixed = to_fixed(emb).reshape(len(tokens), -1)
+    for i, s in enumerate(tokens):
+        fout.write(fixed[i].tobytes())
+        # Control tokens (0=<unk>, 1=BOS, 2=EOS) are non-printing
+        encoded = b"" if i <= 2 else s.encode("utf-8")
+        slot = struct.pack("<H", len(encoded)) + encoded
+        assert len(slot) <= TOK_SLOT_BYTES, f"Token too long: {s!r}"
+        fout.write(slot + b"\x00" * (TOK_SLOT_BYTES - len(slot)))
+    pad_to_paragraph(fout)
+    print(f"  {'token_table (emb+str)':<30}  blk  {len(tokens):>8}  seg=0x{0x2000 + offset // 16:04X}")
+
+def write_rms(fout, w, name):
+    start = fout.tell()
+    fixed = to_fixed(w.flatten())
+    data = fixed.tobytes()
+    total_bytes = ((len(data) + 2 + 15) // 16) * 16
+    paras = total_bytes // 16
+    fout.write(data)
+    fout.write(struct.pack("<H", paras))
+    pad_to_paragraph(fout)
+    assert fout.tell() - start == total_bytes
+    print(f"  {name:<30}  rms  {fixed.size:>8}  seg=0x{0x2000 + start // 16:04X} (paras=0x{paras:X})")
+
 def write_q8_layer(fout, q_layer, scale_q, rows, cols):
     start = fout.tell()
     data = q_layer.tobytes()
     assert len(data) == rows * cols
-    total_bytes = ((10 + len(data) + 15) // 16) * 16
+    total_bytes = ((8 + len(data) + 2 + 15) // 16) * 16
     paras = total_bytes // 16
-    fout.write(struct.pack("<HiHH", paras, scale_q, cols, rows))
+    fout.write(struct.pack("<iHH", scale_q, cols, rows))
     fout.write(data)
+    fout.write(struct.pack("<H", paras))
     pad_to_paragraph(fout)
     assert fout.tell() - start == total_bytes
     return paras
@@ -81,15 +107,6 @@ def load_tokenizer(path):
             _score, slen = struct.unpack("<fi", chunk)
             tokens.append(f.read(slen).decode("utf-8", errors="replace"))
     return tokens
-
-def write_tokenizer(fout, tokens):
-    offset = fout.tell()
-    for s in tokens:
-        encoded = s.encode("utf-8") + b"\0"
-        assert len(encoded) <= TOK_SLOT_BYTES, f"Token too long: {s!r}"
-        fout.write(encoded + b"\x00" * (TOK_SLOT_BYTES - len(encoded)))
-    pad_to_paragraph(fout)
-    print(f"  {'tokenizer':<30}  str  {len(tokens):>8}  seg=0x{0x2000 + offset // 16:04X}")
 
 def main():
     with open(SRC_MODEL, "rb") as f:
@@ -119,7 +136,8 @@ def main():
     # Quantize full tensors identically to upstream (global per-tensor scale)
     wqkv_q, wqkv_s = quantize_q8(np.concatenate([wq, wk, wv], axis=1))
     wo_q,   wo_s   = quantize_q8(wo)
-    w13_q,  w13_s  = quantize_q8(np.concatenate([w1, w3], axis=1))
+    # Interleave (w1[i], w3[i]) rows so R_HB holds (gate[i], up[i]) pairs sequentially
+    w13_q,  w13_s  = quantize_q8(np.stack([w1, w3], axis=2).reshape(nl, 2 * hidden, dim))
     w2_q,   w2_s   = quantize_q8(w2)
 
     # Interleave (sin, cos) pairs for RoPE
@@ -127,8 +145,6 @@ def main():
     freq[0::2], freq[1::2] = sin, cos
 
     with open(DST, "wb") as fout:
-        write_tokenizer(fout, tokens)
-
         for lut, label in [(make_exp_lut(512), "exp_lut"), (make_silu_lut(1024), "silu_lut")]:
             offset = fout.tell()
             fout.write(lut.tobytes())
@@ -136,21 +152,21 @@ def main():
             print(f"  {label:<30}  i32  {len(lut):>8}  seg=0x{0x2000 + offset // 16:04X}")
 
         write_fixed(fout, freq, "freq_cis")
-        write_fixed(fout, token_emb, "token_embedding_table")
+        write_token_table(fout, token_emb, tokens)
 
         layers_start = 0x2000 + fout.tell() // 16
         print(f"  {'layers[0..4]':<30}  blk  {nl:>8}  seg=0x{layers_start:04X}")
         for l in range(nl):
-            write_fixed(fout, rms_att[l], f"rms_att[{l}]")
+            write_rms(fout, rms_att[l], f"rms_att[{l}]")
             write_q8_layer(fout, wqkv_q[l], wqkv_s, dim + 2 * kvd, dim)
             wo_seg = 0x2000 + fout.tell() // 16
             print(f"    layer {l} wo @ seg=0x{wo_seg:04X} (hi=0x{wo_seg >> 8:02X})")
             write_q8_layer(fout, wo_q[l], wo_s, dim, dim)
-            write_fixed(fout, rms_ffn[l], f"rms_ffn[{l}]")
+            write_rms(fout, rms_ffn[l], f"rms_ffn[{l}]")
             write_q8_layer(fout, w13_q[l], w13_s, 2 * hidden, dim)
             write_q8_layer(fout, w2_q[l], w2_s, dim, hidden)
 
-        write_fixed(fout, rms_final, "rms_final_weight")
+        write_rms(fout, rms_final, "rms_final_weight")
 
     size, orig = os.path.getsize(DST), os.path.getsize(SRC_MODEL)
     sectors = (size + 511) // 512
