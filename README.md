@@ -1,7 +1,7 @@
 # sectorllm
 >  The world's smallest llama2 inference engine
 
-A complete Llama2 inference engine that fits in 762 bytes of x86 assembly (booting in real mode with an unreal-mode `GS` segment for the KV cache).
+A complete Llama2 inference engine that fits in 667 bytes of x86/x87 assembly (16-bit real mode with an unreal-mode `GS` segment).
 It boots directly from disk, loads a quantized model, and generates text before any operating system loads.
 
 ![image](image.png)
@@ -43,9 +43,9 @@ make QEMU_ACCEL=kvm:tcg screenshot
 
 The boot sector loads the model data from disk into high memory, then runs a full transformer forward pass for each token.
 
-A python script (`quantize.py`) packs the model into a custom binary format designed for minimal decoding overhead. Weights are quantized to int8 with a global absmax scale and arranged in layer-interleaved execution order with `[scale, cols, rows]` headers and trailing paragraph-stride words, lookup tables for `exp` and `silu` are precomputed and embedded directly, the Q/K/V and gate/up weight matrices are fused so the assembly can issue a single matmul call rather than three, and each token's embedding is paired with its length-prefixed UTF-8 string in a fixed 17-paragraph slot.
+A python script (`quantize.py`) packs the model into a flat binary format with no lookup tables: RoPE `(sin, cos)` pairs (`freq_cis`) and NUL-terminated token strings sit at `FS` (`0x20000`), followed by int8-quantized token embeddings (shared with the LM head) and contiguous layer-interleaved weights (`rms_att`, fused `wqkv`, `wo`, `rms_ffn`, fused `w13`, `w2`, ending at `rms_final`) with `[f32 scale, u16 cols, u16 rows]` headers.
 
-The CPU enters unreal mode (`GS` = 4 GB flat segment) so the unquantized 32-bit Q16.16 KV cache lives above 1 MB instead of being quantized to int8 at runtime.
+Inference runs in 80-bit/float32 x87 FPU arithmetic (`fsqrt` for RMSNorm, `f2xm1`/`fscale` for softmax `exp` and SiLU, and in-place residual accumulation in `matmul`). The CPU enters unreal mode (`GS` = 4 GB flat segment) so contiguous weights and the unquantized float32 KV cache are addressed directly without segment switching.
 
 Sampling is done only via greedy argmax at the moment. There should be enough space for a fancier sampling technique, but the goal was to minimize space.
 

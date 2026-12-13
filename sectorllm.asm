@@ -12,63 +12,38 @@
 bits 16
 org 0x7c00
 
-
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; Model parameters                                                           ;;
+;; Model parameters & memory map (DS = ES = 0x8000, FS = 0x2000, GS = 4GB)    ;;
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-%define DIM 64
-%define DIM_LOG 6
-%define HIDDEN 172
-%define LAYERS 5
-%define HEADS 8
-%define KV_HEADS 4
-%define VOCAB 512               ; Vocab size
-%define SEQ 512                 ; Maximum input sequence length
-%define HEAD_DIM (DIM / HEADS)
-%define KV_DIM (KV_HEADS * HEAD_DIM)
-%define TOKEN_COUNT 300         ; Maximum token count to generate
+%define DIM         64
+%define HIDDEN      172
+%define LAYERS      5
+%define HEADS       8
+%define KV_HEADS    4
+%define HEAD_DIM    (DIM / HEADS)
+%define KV_DIM      (KV_HEADS * HEAD_DIM)
+%define VOCAB       512
+%define TOKEN_COUNT 300
 
+; FS = 0x2000 (0x20000..0x2FFFF)
+%define F_FREQ      0x0000      ; 16 KB: 512 * 4 * (sin, cos) f32
+%define F_STR       0x4000      ;  8 KB: 512 * 16B NUL-terminated strings
+%define F_EMB_SCALE 0x6000      ; f32 scale of token_emb Q8 block
+%define F_EMB_Q     0x6008      ; 32 KB: 512 * 64 int8 token embeddings
 
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; Model layout (loaded at 0x2000:0000 = FS:0000)                             ;;
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-%define MODEL_BASE  0x2000
+; Flat physical addresses accessed via GS (4GB flat)
+%define W_TOK_EMB   0x26000     ; token_emb Q8 matmul block (also LM head)
+%define W_LAYERS    0x2E008     ; contiguous layers[0..4] + rms_final
 
-; Sizes in paragraphs
-%define P_EXP_LUT   (512 * 4 / 16)                      ; 0x0080 (FS:0x0000)
-%define P_SILU_LUT  (1024 * 4 / 16)                     ; 0x0100 (FS:0x0800)
-%define P_FREQ      (SEQ * (HEAD_DIM/2) * 2 * 4 / 16)   ; 0x0400
-%define P_TOK_ENTRY 17                                  ; 256B emb + 16B [u16 len][str]
-%define P_TOKEN_EMB (VOCAB * P_TOK_ENTRY)               ; 0x2200
-%define P_LAYER     (0x11 + 0x201 + 0x101 + 0x11 + 0x561 + 0x2B1)
-
-; Dynamic Segments
-%define W_FREQ_CIS  (MODEL_BASE + P_EXP_LUT + P_SILU_LUT)
-%define W_TOKEN_EMB (W_FREQ_CIS + P_FREQ)
-%define W_LAYERS    (W_TOKEN_EMB + P_TOKEN_EMB)
-%define W_RMS_FINAL (W_LAYERS + LAYERS * P_LAYER)
-
-
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; Scratch data (ES = 0x8000)                                                 ;;
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-%define R_X       0x0000    ; FP16.16[DIM]
-%define R_XB      0x0100    ; FP16.16[DIM]
-%define R_HB      0x0200    ; FP16.16[2*HIDDEN], overlaps dead R_QKV
-%define R_QKV     0x0200    ; 512 bytes (Q=256, K=128, V=128)
-%define R_XB2     0x0200    ; FP16.16[DIM], overlaps dead R_QKV
-
-; Global State Variables
-%define R_MAX     0x0100    ; dword, overlaps dead R_XB during logits
-%define R_BEST    0x0104    ; word
-%define W_PTR     0x07E6    ; word (current layer weight segment cursor)
-%define CUR_POS   0x07E8    ; word
-
-%define R_ATT     0x0800    ; FP16.16[SEQ], single head-local buffer (0x0800*32 == 0 mod 65536)
-
-; KV cache bank offset added to W_PTR high byte (0x49, 0x54, 0x5F, 0x6A, 0x75)
-%define K_CACHE_SEG  0
-%define V_CACHE_SEG  1
+; Scratch offsets in DS = ES = 0x8000
+%define R_X         0x0000      ; float32[64]
+%define R_XB        0x0100      ; float32[64]
+%define R_QKV       0x0200      ; Q=0x0200, K=0x0300, V=0x0380 (overlaps R_HB)
+%define R_HB        0x0200      ; float32[2*172]
+%define KV_PTR      0x07E4      ; dword KV layer base (0x00100000..0x00180000)
+%define CUR_POS     0x07E8      ; word (physical 0x807E8)
+%define R_TMP       0x07F0      ; word temp for int8->f32 fild
+%define R_ATT       0x0800      ; float32[512] (attention exp & LM logits)
 
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -83,280 +58,265 @@ entry:
     mov cl, 2
     int 0x13
 
-    ; Enter unreal mode (GS = 4GB flat data segment via GDT entry 2, DPL=3)
+    ; Enter unreal mode (GS = 4GB flat via GDT entry 2, DPL=3)
     lgdt [gdt_desc]
     mov eax, cr0                ; 0x60000010 in QEMU/SeaBIOS
-    inc ax                      ; PE=1, selector 0x0011 (index 2, RPL=1)
+    inc ax                      ; PE = 1, selector 0x0011 (index 2, RPL=1)
     mov cr0, eax
     mov gs, ax
-    dec ax                      ; PE=0, AX = 0x0010
+    dec ax                      ; PE = 0, AX = 0x0010
     mov cr0, eax
 
-    ; Build DAP on the stack and load the model at 0x2000:0
-    mov bp, MODEL_BASE
-    push 2                      ; start LBA = 2
+    ; Build DAP on stack and load model from LBA 2
+    mov bp, 0x2000
+    mov fs, bp                  ; FS = 0x2000
+    push 2                      ; LBA = 2 (right after 1024B engine image)
     push bp                     ; target segment = 0x2000
     push es                     ; target offset = 0x0000
-    push 64                     ; sector count
+    push DIM                    ; 64 sectors per read
     push ax                     ; DAP size = 0x0010
     mov si, sp
-    mov fs, bp                  ; FS = MODEL_BASE (0x2000)
-    mov cl, 12
-.load_model:
+    mov cl, 12                  ; 12 * 64 = 768 sectors (384 KB)
+.load:
     mov ah, 0x42
     int 0x13
     add dword [si + 6], 0x00400800
-    loop .load_model
+c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
+    loop .load
 
-    ; Recover ES = 0x8000, BX = 0 from final DAP segment:offset pair
+    ; DS = ES = 0x8000, BX = 0 (from final DAP segment:offset pair)
     les bx, [si + 4]
+    push es
+    pop ds
 
-start_inference:
     inc bx                      ; BOS = 1
     push TOKEN_COUNT + 1        ; 1 BOS + 300 generated tokens
-.gen_loop:
-    ; Load embedding[BX] into R_X, leaving SI = 256 pointing at [u16 len][chars]
-    call set_ds_token_emb
-    rep movsd                   ; R_X = embedding[BX], SI = 256, DI = R_XB, CX = 0
 
-    ; Print token BX (BOS has len=0 so it is skipped)
-    lodsw                       ; AX = len
-    xchg ax, cx                 ; CX = len
-    jcxz .pt_done
+.gen_loop:
+    ; Print token string at FS:0x4000 + BX*16 (tokens 0..2 are empty "")
+    imul si, bx, 16
+    push bx
+    xor bx, bx                  ; BH = page 0
     mov ah, 0x0E
-.pt_chr:
-    lodsb
+.pt:
+    mov al, [fs:si + F_STR]
+    inc si
+    test al, al
+    jz .pt_done
     int 0x10
-    loop .pt_chr
+    jmp short .pt
 .pt_done:
+    pop bx
     pop ax
     dec ax
-    jz $                        ; halt after printing TOKEN_COUNT-th token (CUR_POS == 300)
+    jz $
     push ax
 
-    mov word [es:W_PTR], W_LAYERS
+    ; Dequantize emb[BX] from FS:F_EMB_Q + BX*64 into R_X (DI: 0 -> R_XB)
+    fld dword [fs:F_EMB_SCALE]
+    shl bx, 6
+    xor di, di
+    mov cl, DIM
+.emb:
+    mov al, [fs:bx + F_EMB_Q]
+    call fild_al
+    fmul st0, st1
+    fstp dword [di]
+    inc bx
+    scasd
+    loop .emb
+    fstp st0                    ; DI == R_XB (0x0100)
+
+    mov esi, W_LAYERS
+    mov byte [KV_PTR + 2], 0x10 ; KV_PTR = 0x00100000 (bytes 0,1,3 stay 0)
 
 .layer:
-    call do_rmsnorm_matmul      ; R_XB = rmsnorm(R_X), R_QKV = w_wqkv * R_XB
+    call do_rmsnorm_matmul      ; R_XB = rmsnorm(R_X), R_QKV = wqkv * R_XB; ESI -> wo
+    push esi                    ; save wo pointer
 
-    ; --- Apply RoPE to Q and K in-place (inlined, (sin, cos) pairs) ---
+    ; RoPE in-place on Q and K (12 heads, 4 pairs/head, FS:0 = freq_cis)
     mov di, R_QKV
     mov cl, HEADS + KV_HEADS
-    imul si, [es:CUR_POS], 32
-    push W_FREQ_CIS
-    pop ds
-.rope_head:
+    imul si, [CUR_POS], 32
+.rope_h:
     push si
     push cx
     mov cl, 4
-.rope_pair:
-    call q16_load_mul_esdi      ; ebp = sin (SI+=4), eax = x0 * sin
-    xchg eax, ebx               ; ebx = x0 * sin
-    push di
-    scasd
-    call q16_mul_esdi_ebp       ; x1 * sin
-    pop di
-    push eax
-    call q16_load_mul_esdi      ; ebp = cos (SI+=4), eax = x0 * cos
-    pop edx                     ; edx = x1 * sin
-    sub eax, edx                ; new_x0 = x0*cos - x1*sin
-    stosd                       ; [es:di] = new_x0, DI += 4
-    call q16_mul_esdi_ebp       ; x1 * cos
-    add eax, ebx                ; new_x1 = x1*cos + x0*sin
-    stosd                       ; [es:di] = new_x1, DI += 4
-    loop .rope_pair
+.rope_p:
+    fld dword [fs:si]           ; sin
+    fld dword [fs:si + 4]       ; cos, sin
+    fld dword [di]              ; x0, cos, sin
+    fld dword [di + 4]          ; x1, x0, cos, sin
+    fld st1                     ; x0, x1, x0, cos, sin
+    fmul st0, st3               ; x0*cos, x1, x0, cos, sin
+    fld st1                     ; x1, x0*cos, x1, x0, cos, sin
+    fmul st0, st5               ; x1*sin, x0*cos, x1, x0, cos, sin
+    fsubp                       ; new_x0, x1, x0, cos, sin
+    fstp dword [di]             ; x1, x0, cos, sin
+    fmulp st2, st0              ; x0, x1*cos, sin
+    fmulp st2, st0              ; x1*cos, x0*sin
+    faddp                       ; new_x1
+    fstp dword [di + 4]
+    add di, 8
+    add si, 8
+    loop .rope_p
     pop cx
     pop si
-    loop .rope_head
+    loop .rope_h
 
-    ; --- Cache K and V (uses SI = CUR_POS * 32 from RoPE!) ---
-    call cache_kv               ; returns with BP = 0, CX = 0
+    ; Cache K and V (256B contiguous [K(128B), V(128B)] at KV_PTR + pos*256)
+    movzx ebx, si               ; SI = CUR_POS * 32 from RoPE
+    shl ebx, 3                  ; CUR_POS * 256
+    add ebx, [KV_PTR]
+    mov si, R_QKV + DIM * 4     ; R_K (followed immediately by R_V)
+    mov cl, 2 * KV_DIM
+.cache:
+    lodsd
+    mov [gs:ebx], eax
+    add bx, 4                   ; aligned to 256B slot so BX never wraps!
+    loop .cache
 
-    ; --- Multi-head grouped-query attention (inlined) ---
+    ; Zero R_XB and run multi-head attention
     mov di, R_XB
-    push di
-    mov cl, DIM * 2
     xor ax, ax
-    rep stosw                   ; clear R_XB; BP is still 0 from cache_kv!
+    mov cl, DIM * 2
+    rep stosw
 
-.att_head:
-    ; 1. QK dot products
-    call set_att_cx
-.t_loop:
+    xor bp, bp                  ; h = 0..7
+.att_h:
+    ; 1. Fused QK dot + /sqrt(8) + exp + sum (no max pass needed in x87!)
+    fldz                        ; st0 = sum = 0
+    call set_att_cx             ; DI = R_ATT, CX = CUR_POS + 1
+    mov esi, [KV_PTR]
+    imul ax, bp, 16
+    and al, 0xE0                ; (bp >> 1) * 32
+    xchg ax, si                 ; ESI = &K[l][0][kvh] (low 16 of KV_PTR is 0!)
+    push esi                    ; save &K[l][0][kvh] for V loop
+.qk_t:
     push cx
-    mov dx, (R_QKV & 0xFF00) | K_CACHE_SEG
-    call get_kv_ptr             ; ESI = K[t][kvh], BX = &Q[h], CX = HEAD_DIM
-    push bp
-    xor ebp, ebp
-.dot_loop:
+    imul bx, bp, 32
+    mov bh, R_QKV >> 8          ; BX = &Q[h]
+    mov cx, HEAD_DIM
+    fldz                        ; dot, sum
+.qk_d:
+    fld dword [gs:esi]
+    fmul dword [bx]
+    faddp
     a32 gs lodsd
-    imul dword [es:bx]
-    call q16_acc_ebp
     add bx, 4
-    loop .dot_loop
-    xchg eax, ebp
-    pop bp
-
-    mov cx, 23170               ; ECX high word is 0 (from bsr in inv_sqrt)
-    imul ecx
-    call q16_shift
-    stosd                       ; R_ATT[t] = a_t, DI += 4
-    pop cx
-    loop .t_loop
-
-    ; 2. Softmax over R_ATT[0..CUR_POS]
-    call set_att_cx
-.max:
+    loop .qk_d
+    fmul dword [cs:c_inv_sqrt8]
+    call f_exp                  ; exp(score), sum
+    fadd st1, st0               ; sum += exp
+    fstp dword [di]             ; R_ATT[t] = exp
     scasd
-    cmovl eax, [es:di-4]
-    loop .max
+    add esi, 256 - 32           ; next token K[t+1][kvh]
+    pop cx
+    loop .qk_t
 
+    ; 2. Fused softmax div + weighted sum of V
+    pop esi
+    sub esi, -128               ; &V[l][0][kvh] = &K[l][0][kvh] + 128
     call set_att_cx
-    xor esi, esi
-.s_exp:
-    push eax
-    sub eax, [es:di]
-    shr eax, 8
-    and al, 0xFC
-    mov bx, 2044
-    cmp bx, ax
-    cmova bx, ax
-    mov eax, [fs:bx]
-    add esi, eax
-    stosd
-    pop eax
-    loop .s_exp
-
-    ; 2b/3. Fused softmax division + weighted sum of V
-    call set_att_cx
-.v_loop:
+.v_t:
     push cx
-    mov eax, [es:di]
-    mul dword [fs:0]            ; edx:eax = exp << 16
-    div esi
-    push esi
-    push bp
-    push eax
-    mov dx, (R_XB & 0xFF00) | V_CACHE_SEG
-    call get_kv_ptr             ; ESI = V[t][kvh], BX = &R_XB[h], CX = HEAD_DIM
-    pop ebp
+    fld dword [di]
+    fdiv st0, st1               ; prob, sum
+    imul bx, bp, 32
+    mov bh, R_XB >> 8           ; BX = &R_XB[h]
+    mov cx, HEAD_DIM
 .v_mac:
+    fld dword [gs:esi]
+    fmul st0, st1
+    fadd dword [bx]
+    fstp dword [bx]
     a32 gs lodsd
-    call q16_mul_ebp
-    add [es:bx], eax
     add bx, 4
     loop .v_mac
-    pop bp
-    pop esi
+    fstp st0                    ; pop prob
+    add esi, 256 - 32           ; next token V[t+1][kvh]
     scasd
     pop cx
-    loop .v_loop
+    loop .v_t
+    fstp st0                    ; pop sum
 
     inc bp
     cmp bp, HEADS
-    jne .att_head               ; BX = R_XB2 (0x0200) after h=7!
+    jne .att_h
 
-    pop di
-    call do_matmul_add_rx       ; R_X += w_wo * R_XB, DI = R_XB
+    ; WO + residual directly into R_X (DI = 0 -> matmul accumulates into R_X!)
+    pop esi                     ; wo[l]
+    mov bx, R_XB
+    xor di, di
+    call matmul                 ; R_X += wo * R_XB; DI = R_XB, ESI = rms_ffn[l]
 
-    call do_rmsnorm_matmul      ; R_XB = rmsnorm(R_X), R_HB = w_w13 * R_XB
+    ; FFN: RMSNorm + W13
+    call do_rmsnorm_matmul      ; R_HB = w13 * rmsnorm(R_X); ESI = w2[l]
 
-    ; --- SiLU gating (inlined) ---
+    ; SiLU gating
     mov di, R_HB
     push di
-    mov si, R_HB + HIDDEN * 4
     mov cl, HIDDEN
-.silu_lp:
-    mov ax, [es:di+1]
-    and al, 0xFC
-    xchg ax, bx
-    es lodsd                    ; up[i]
-    imul dword [fs:bx + 0x1000]
-    call q16_shift
-    stosd
-    loop .silu_lp
-    xchg di, bx
-    pop di
+.silu:
+    fld dword [di]
+    fld st0
+    fchs
+    call f_exp
+    fld1
+    faddp
+    fdivp
+    fmul dword [di + HIDDEN * 4]
+    fstp dword [di]
+    scasd
+    loop .silu
 
-    call do_matmul_add_rx       ; R_X += w_w2 * R_HB, DI = R_XB
+    ; W2 + residual directly into R_X
+    pop bx                      ; R_HB
+    xor di, di
+    call matmul                 ; R_X += w2 * R_HB; DI = R_XB, ESI = next layer
 
-    cmp byte [es:W_PTR + 1], W_RMS_FINAL >> 8
+    add byte [KV_PTR + 2], 2
+    cmp byte [KV_PTR + 2], 0x1A
     jne .layer
 
-    ; Final normalization (W_PTR now points to W_RMS_FINAL!)
-    call zero_di_do_rmsnorm     ; R_X = rmsnorm(R_X, w_rms_final)
+    ; Final RMSNorm (ESI -> rms_final)
+    xor di, di
+    call rmsnorm
 
-    ; Greedy argmax over logits (511 down to 0; BX is 0x0100 after final rmsnorm!)
-    dec bl                      ; BX = 0x01FF = VOCAB - 1
-.lm_loop:
-    call set_ds_token_emb       ; DS = token[BX], SI = 0, DI = 0, CX = DIM
-    xor ebp, ebp
-.dot:
-    lodsd
-    imul dword [es:di]
-    call q16_acc_ebp
-    scasd
-    loop .dot
+    ; LM head via matmul (all 512 logits -> R_ATT[0..511])
+    mov esi, W_TOK_EMB
+    xor bx, bx                  ; R_X
+    mov di, R_ATT
+    call matmul
 
-    cmp ebp, [es:di]            ; DI == 0x0100 == R_MAX
-    jle .skip_max
-    xchg eax, ebp
-    stosd
-    xchg ax, bx
-    stosw
-    xchg ax, bx
-.skip_max:
+    ; Greedy argmax backwards over R_ATT[511..0]
+    mov bx, VOCAB - 1
+    fld dword [di - 4]          ; best = R_ATT[511]
+.arg:
+    sub di, 4
+    fld dword [di]
+    fcomi st0, st1
+    jb .arg_skip
+    mov dx, bx
+    fxch
+.arg_skip:
+    fstp st0
     dec bx
-    jns .lm_loop
+    jns .arg
+    fstp st0
 
-    mov bx, [es:di + R_BEST - R_MAX]
+    mov bx, dx
     cmp bx, 2
     jbe $
-
-    inc word [es:CUR_POS]
+    inc word [CUR_POS]
     jmp .gen_loop
 
 
-; Pack subroutines into remaining boot-sector space up to 510 bytes (exact 510/510):
-do_matmul_add_rx:
-    call do_matmul
-vadd_rx:
-    dec bh
-    xchg si, bx
-    xor di, di
-    mov cl, DIM
-.lp:
-    es lodsd
-    add [es:di], eax
-    scasd
-    loop .lp
-    ret
-
-get_kv_ptr:
-    mov al, [es:W_PTR + 1]
-    add al, dl
-    cbw
-    push ax
-    imul bx, bp, 32
-    mov bh, dh
-    imul ax, bp, 16
-    and al, 0x60
-    imul cx, di, 32
-    add ax, cx
-    push ax
-    pop esi
-    mov cx, HEAD_DIM
-    ret
-
-q16_load_mul_esdi:
-    lodsd
-    xchg eax, ebp
-q16_mul_esdi_ebp:
-    mov eax, [es:di]
-q16_mul_ebp:
-    imul ebp
-q16_shift:
-    shrd eax, edx, 16
+; Pack hot helper into boot sector up to 510 bytes
+set_att_cx:
+    mov di, R_ATT
+    mov cx, [CUR_POS]
+    inc cx
     ret
 
 %assign bootsector_size $ - $$
@@ -369,146 +329,90 @@ dw 0xAA55
 ;; Stage 2                                                                    ;;
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-set_att_cx:
-    mov di, R_ATT
-    mov cx, [es:CUR_POS]
-    inc cx
+fild_al:
+    cbw
+    mov [R_TMP], ax
+    fild word [R_TMP]
     ret
 
-zero_di_do_rmsnorm:
-    xor di, di
-do_rmsnorm:
-    mov ds, [es:W_PTR]
+f_exp:
+    fldl2e
+    fmulp
+    fld st0
+    frndint
+    fsub st1, st0
+    fxch
+    f2xm1
+    fld1
+    faddp
+    fscale
+    fstp st1
+    ret
 
 rmsnorm:
-    xor ebp, ebp
+    xor bx, bx                  ; R_X
     mov cl, DIM
-    xor si, si
-    push si
+    fldz
 .sum:
-    es lodsd
-    imul eax
-    call q16_acc_ebp
+    fld dword [bx]
+    fmul st0, st0
+    faddp
+    add bx, 4
     loop .sum
-
-    ; ss = (sum / DIM) + epsilon
-    shr ebp, DIM_LOG
-    inc bp
-
-    ; Inline inv_sqrt: EBP = 1 / sqrt(EBP)
-    bsr ecx, ebp
-    inc cx
-    shr cl, 1
-    mov eax, 1 << 24
-    shr eax, cl
-    mov cl, 5
-.isqrt_lp:
-    mov esi, eax
-    mul eax
-    call q16_shift
-    call q16_mul_ebp
-    neg eax
-    add eax, 3*65536
-    mul esi
-    call q16_shift
-    shr eax, 1
-    loop .isqrt_lp
-    xchg eax, ebp
-
-    pop si
+    fidiv word [cs:c_dim]       ; divide by DIM (64)
+    fsqrt
+    xor bx, bx                  ; R_X
     mov cl, DIM
 .norm:
-    es lodsd
-    call q16_mul_ebp
-    imul dword [si-4]
-    call q16_shift
-    stosd
+    fld dword [bx]
+    fdiv st0, st1
+    fmul dword [gs:esi]
+    fstp dword [di]
+    a32 gs lodsd
+    scasd
+    add bx, 4
     loop .norm
-    mov bx, di
-    mov di, si
-advance_w_ptr:
-    lodsw                       ; trailing uint16 paras
-    add [es:W_PTR], ax
+    fstp st0
     ret
-
 
 do_rmsnorm_matmul:
-    call do_rmsnorm
-do_matmul:
-    mov ds, [es:W_PTR]
-    xor si, si
-    lodsd                       ; scale
-    xchg eax, ebp
-    lodsw                       ; cols
-    xchg ax, cx
-    lodsw                       ; rows
-
+    call rmsnorm
 matmul:
+    fld dword [gs:esi]          ; scale
+    a32 gs lodsd
+    a32 gs lodsw                ; cols
+    xchg dx, ax
+    a32 gs lodsw                ; rows
+    xchg bp, ax
 .row:
-    push ax
-    push cx
-    push di
+    fldz
+    mov cx, dx
     push bx
-    xor ebx, ebx
 .dot:
-    lodsb
-    cbw
-    cwde
-    imul dword [es:di]
-    scasd
-    add ebx, eax
-    loop .dot
-    xchg eax, ebx
-    call q16_mul_ebp
-    pop di
-    stosd
-    mov bx, di
-    pop di
-    pop cx
-    pop ax
-    dec ax
-    jnz .row
-    jmp short advance_w_ptr
-
-
-cache_kv:
-    xchg di, si
-    shr di, 3
-    mov si, R_QKV + DIM * 4
-    xor bp, bp
-    xor dl, dl                  ; K_CACHE_SEG = 0
-    call .one
-    inc dx                      ; V_CACHE_SEG = 1
-.one:
-    push si
-    call get_kv_ptr
-    xchg ebx, esi
-    pop si
-    mov cl, KV_DIM
-.lp:
-    es lodsd
-    mov [gs:ebx], eax
+    a32 gs lodsb
+    call fild_al
+    fmul dword [bx]
     add bx, 4
-    loop .lp
+    faddp
+    loop .dot
+    pop bx
+    fmul st0, st1
+    cmp di, R_XB                ; if DI < R_XB (i.e. R_X), accumulate residual!
+    jnc .store
+    fadd dword [di]
+.store:
+    fstp dword [di]
+    scasd
+    dec bp
+    jnz .row
+    fstp st0
     ret
 
-
-set_ds_token_emb:
-    imul ax, bx, P_TOK_ENTRY
-    add ax, W_TOKEN_EMB
-    mov ds, ax
-    xor si, si
-    xor di, di
-    mov cl, DIM
-    ret
-
-q16_acc_ebp:
-    call q16_shift
-    add ebp, eax
-    ret
+c_inv_sqrt8:
+    dd 0x3eb504f3               ; 1 / sqrt(8)
 
 ; Overlapped GDT descriptor + single 4GB flat data descriptor (entry 2, DPL=3)
-; gdt_desc limit = last 2 bytes of q16_acc_ebp (C5 C3 >= 0xC300 >= 23)
+; gdt_desc limit = last 2 bytes of c_inv_sqrt8 (0x3EB5 >= 23)
 gdt_desc equ $ - 2
 gdt:
     dw gdt - 16
@@ -518,4 +422,4 @@ gdt:
 _code_end:
 %assign code_size _code_end - $$
 %warning The total code is code_size bytes.
-times 1024-($-$$) db 0
+times 1024 - ($ - $$) db 0
