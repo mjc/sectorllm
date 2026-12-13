@@ -161,12 +161,27 @@ start_inference:
 .gen_loop:
     call forward
     jbe $
-    call print_token
+
+    ; Print the token string from BX
+    push VOCAB_PTR              ; DS = VOCAB_PTR
+    pop ds
+    push bx
+    shl bx, 1
+    mov si, [bx]
+    mov ah, 0x0E                ; teletype out
+.print_str:
+    lodsb                       ; c=VOCAB_PTR[SI++]
+    test al, al
+    jz .print_done              ; stop at NULL
+    int 0x10                    ; print c
+    jmp .print_str
+.print_done:
+    pop bx
     inc word [es:CUR_POS]
     jmp .gen_loop
 
 
-; rmsnorm helper: sets up DS and BX before doing rmsnorm logic
+; rmsnorm helper: sets up DS before doing rmsnorm logic
 ; in AX:      weight segment base
 ; in ES:DI:   output buffer
 zero_di_do_rmsnorm:
@@ -174,7 +189,6 @@ zero_di_do_rmsnorm:
 do_rmsnorm:
         add ax, [es:CUR_LAYER]
         mov ds, ax
-        xor bx, bx
 
 ; Compute RMSNorm: out[i] = x[i] * w[i] / sqrt(mean(x^2) + epsilon)
 ; in  ES:DI: output buffer (FP16.16[DIM])
@@ -224,13 +238,14 @@ rmsnorm:
 .norm:
     es lodsd              ; eax = x[i], SI += 4
     call q16_mul_ebp      ; eax = x[i] * (1/sqrt(ss))
-    imul dword [bx]       ; eax *= w[i]
+    imul dword [si-4]     ; eax *= w[i]
     call q16_shift        ; eax = x[i] * w[i] / sqrt(ss)
-    add bx, 4             ; advance weight pointer
     stosd                 ; write to output, DI += 4
     loop .norm
 .done:
-    xchg di, bx
+    xchg ax, si           ; DI = 0x100 (R_XB), BX = 0x200 (R_QKV/R_HB)
+    xchg ax, di
+    xchg ax, bx
     ret
 
 ; matmul helper:
@@ -344,21 +359,13 @@ apply_rope:
 
     ; new_x0 = x0*cos - x1*sin
     mov eax, [si+4]             ; sin
-    call q16_mul_ebx            ; x1*sin
-    push eax
-    lodsd                       ; cos, SI += 4
-    call q16_mul_ebp            ; x0*cos
-    pop edx
+    call .term                  ; eax = x0*cos, edx = x1*sin, SI += 4
     sub eax, edx                ; new_x0
     stosd                       ; store new_x0, DI += 4
 
     ; new_x1 = x0*sin + x1*cos
     mov eax, [si-4]             ; cos
-    call q16_mul_ebx            ; x1*cos
-    push eax
-    lodsd                       ; sin, SI += 4
-    call q16_mul_ebp            ; x0*sin
-    pop edx
+    call .term                  ; eax = x0*sin, edx = x1*cos, SI += 4
     add eax, edx                ; new_x1
     stosd                       ; store new_x1, DI += 4
     loop .pair_loop
@@ -368,26 +375,18 @@ apply_rope:
     loop .head_loop
     ret
 
-
-
-; Print the token string from the corresponding number.
-; in BX: Token number
-print_token:
-    push VOCAB_PTR              ; DS = VOCAB_PTR
-    pop ds
-    push bx
-    shl bx, 1
-    mov si, [bx]
-    mov ah, 0x0E                ; teletype out
-.print_str:
-    lodsb                       ; c=VOCAB_PTR[SI++]
-    test al, al
-    jz .done                    ; stop at NULL
-    int 0x10                    ; print c
-    jmp .print_str
-.done:
-    pop bx
+; in EAX: freq for EBX, [SI]: freq for EBP (advanced by 4)
+; out EAX = EBP*[SI]>>16, EDX = EBX*EAX>>16
+.term:
+    imul ebx
+    call q16_shift
+    push eax
+    lodsd
+    call q16_mul_ebp
+    pop edx
     ret
+
+
 
 ; Set DS to a segmented address for KV cache access.
 ; two entry points for different cache stride sizes.
@@ -418,119 +417,6 @@ quant_kv_cache:
     mov cl, KV_DIM
     push si
     xor ebx, ebx
-    jmp quant_cache
-
-; Compute the byte offset into the KV cache for a given token and KV head
-; The cache layout is [token][kv_head][DIM] with each element being int8
-; in DI:   t (token position)
-; in BP:   h (attention head index)
-; out BX:  t * KV_DIM + kvh * HEAD_DIM
-call_set_seg_1024_jmp_get_kv_offset:
-    call set_seg_1024
-get_kv_offset:
-    imul bx, di, 32 ; bx = t * 32 (KV_DIM bytes per token)
-    imul cx, bp, 4
-    and cl, 0x18 ; cx = (h / 2) * HEAD_DIM
-    add bx, cx ; bx = offset of this token's KV head slice
-    ret
-
-; Compute a pointer into the attention score buffer.
-; R_ATT layout is [head][token], each element being FP16.16
-; in BP:  h (head index)
-; in DI:  t (token position)
-; out SI: &R_ATT[h][t], DX: t * 4
-get_att_ptr:
-    inc bp
-    imul si, bp, 2048      ; (h + 1) * 2048, with R_ATT at 0x0800
-    dec bp
-    imul dx, di, 4         ; dx = t * 4 (4 bytes per score)
-    add si, dx             ; SI = &R_ATT[h][t]
-    ret
-
-; Fixed-point Q16.16 multiply + shift helpers
-q16_sq:
-    imul eax
-    jmp short q16_shift
-q16_mul_esi:
-    imul esi
-    jmp short q16_shift
-q16_mul_ebx:
-    imul ebx
-    jmp short q16_shift
-q16_mul_ebp:
-    imul ebp
-q16_shift:
-    shrd eax, edx, 16
-    ret
-
-set_ds_token_emb_tail:
-    mov ds, ax
-zero_si_zero_di_jmp_get_pos_count:
-    xor si, si
-
-zero_di_jmp_get_pos_count:
-    xor di, di
-get_pos_count:
-    mov cx, [es:CUR_POS]
-    inc cx
-    ret
-
-quant_cache_div_tail:
-    cdq                         ; sign-extend into edx
-    idiv ebp                    ; eax = round(x/scale), clamped to int8
-
-quant_cache_store_tail:
-    mov [bx], al                ; store quantized byte
-
-inc_bx_q_lp_tail:
-    inc bx
-
-quant_cache_q_lp_tail:
-    loop quant_cache.q_lp
-    ret
-
-; SiLU gating: out[i] = silu(gate[i]) * up[i]
-; where silu(x) = x * sigmoid(x), looked up from a precomputed table
-silu_gate:
-    mov di, R_HB                ; DI = gate vector
-    push di
-    mov si, R_HB+HIDDEN*4       ; SI = up vector
-    mov cl, HIDDEN
-.lp:
-    ; Compute silu_lut index from gate[i]
-    mov eax, [es:di]            ; eax = gate[i] (FP16.16)
-    sar eax, 8                  ; byte offset into silu_lut
-    and al, 0xFC
-    add ah, 0x10
-    xchg ax, bx                 ; bx = silu_lut byte offset
-
-    ; Multiply by up[i] and store in gate[i]
-    es lodsd                    ; eax = up[i]
-    imul dword [fs:bx]          ; eax = up[i] * silu(gate[i])
-    call q16_shift              ; shift back to FP16.16
-    stosd                       ; gate[i] = res, DI += 4
-    loop .lp
-    xchg di, bx
-    pop di
-    ret
-
-_bootsector_end:
-%assign bootsector_size _bootsector_end - $$
-%warning boot sector is bootsector_size bytes.
-times 510 - ($ - $$) db 0
-dw 0xAA55
-
-
-
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; Sector 1 and 2                                                             ;;
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-
-set_ds_token_emb:
-    imul ax, bx, 16
-    add ax, W_TOKEN_EMB
-    jmp set_ds_token_emb_tail
-
 quant_cache:
     ; Find max absolute value
 .max_lp:
@@ -564,7 +450,65 @@ quant_cache:
     mov cl, KV_DIM
 .q_lp:
     es lodsd
-    jmp quant_cache_div_tail
+    cdq                         ; sign-extend into edx
+    idiv ebp                    ; eax = round(x/scale), clamped to int8
+    mov [bx], al                ; store quantized byte
+    inc bx
+    loop .q_lp
+    ret
+
+; Compute the byte offset into the KV cache for a given token and KV head
+; The cache layout is [token][kv_head][DIM] with each element being int8
+; in DI:   R_ATT + t * 4
+; in BP:   h (attention head index)
+; out BX:  (R_ATT * 8) + t * KV_DIM + kvh * HEAD_DIM
+call_set_seg_1024_jmp_get_kv_offset:
+    call set_seg_1024
+get_kv_offset:
+    imul bx, di, 8 ; bx = 0x4000 + t * 32 (KV_DIM bytes per token)
+    imul cx, bp, 4
+    and cl, 0x18 ; cx = (h / 2) * HEAD_DIM
+    add bx, cx ; bx = offset of this token's KV head slice
+    ret
+
+; Fixed-point Q16.16 multiply + shift helpers
+q16_sq:
+    imul eax
+    jmp short q16_shift
+q16_mul_esi:
+    imul esi
+    jmp short q16_shift
+q16_mul_ebp:
+    imul ebp
+q16_shift:
+    shrd eax, edx, 16
+    ret
+
+di_ratt_pos_count:
+    mov di, R_ATT
+    mov cx, [es:CUR_POS]
+    inc cx
+    ret
+
+set_ds_token_emb:
+    imul ax, bx, 16
+    add ax, W_TOKEN_EMB
+    mov ds, ax
+    xor si, si
+    xor di, di
+    ret
+
+_bootsector_end:
+%assign bootsector_size _bootsector_end - $$
+%warning boot sector is bootsector_size bytes.
+times 510 - ($ - $$) db 0
+dw 0xAA55
+
+
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Sector 1 and 2                                                             ;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 ; Full forward pass of the transformer for one token.
 ; in BX:  input token index
@@ -575,7 +519,7 @@ forward:
     mov cl, DIM * 2             ; dword
     rep movsw                   ; R_X = embedding[token]
 
-    mov word [es:CUR_LAYER], -LAYERS * 16
+    sub word [es:CUR_LAYER], LAYERS * 16
 
 .layer:
     ; Normalize input before attention
@@ -600,91 +544,7 @@ forward:
     call quant_kv_cache         ; KC/VC[layer][pos] = quantize(K/V)
 
 
-    ; Compute attention scores, softmax and weight sum of V
-    call attention              ; R_XB = attention(Q, KC, VC)
-
-    ; Project attention output back to DIM
-    mov ax, W_WO_S
-    mov cl, 0x10
-    mov di, R_XB
-    mov bh, R_XB2 >> 8
-    call do_matmul              ; R_XB2 = w_wo * R_XB
-
-    ; Residual connection
-    call vadd_rx                ; R_X += R_XB2
-
-    ; FFN
-
-    ; Normalize before FFN
-    mov ax, W_RMS_FFN + LAYERS * 16
-    call do_rmsnorm             ; R_XB = rmsnorm(R_X, w_rms_ffn[layer])
-
-    ; Project up to hidden dim
-    mov ax, W_W13_S
-    mov cl, 0x56
-    call do_matmul              ; R_HB = [gate | up] = w_w13 * R_XB
-
-    ; Apply SiLU gating
-    call silu_gate
-
-    ; Project back down to DIM
-    mov ax, W_W2_S
-    mov cl, P_W2_Q_L >> 4
-    call do_matmul              ; R_XB = w_w2 * R_HB
-
-    ; Residual connection
-    call vadd_rx                ; R_X + R_XB
-
-    ; Go to next layer
-    add word [es:CUR_LAYER], 16
-    jnz .layer
-
-    ; Final normalization (CUR_LAYER == 0)
-    mov ax, W_RMS_FINAL
-    call zero_di_do_rmsnorm     ; R_X = rmsnorm(R_X, w_rms_final)
-
-    ; Compute logits and pick best token (use greedy argmax)
-    xor bx, bx                       ; BX = token index
-
-; logit computation: dot(R_X, embedding[i])
-; Since the model uses weight tying, the output projection reuses
-; the token embedding table the logit for token i is just the
-; dot product of the final hidden state with embedding[i].
-.lm_loop:
-    call set_ds_token_emb
-
-    xor ebp, ebp                ; ebp dot accumulator
-    mov cl, DIM
-.dot:
-    lodsd                       ; eax = embedding[i][j], SI += 4
-    imul dword [es:di]          ; edx:eax = embedding[i][j] * R_X[j]
-    call q16_shift              ; inline this for more perf, but it'll cost you two bytes!
-    add ebp, eax                ; accumulate
-    scasd                       ; DI += 4
-    loop .dot
-
-; argmax, just track the highest scoring token
-    cmp ebp, [es:di + R_MAX - DIM*4]
-    jle .skip_max
-.set_max:
-    xchg eax, ebp
-    stosd
-    xchg ax, bx
-    stosw
-    xchg ax, bx
-.skip_max:
-    inc bx
-    test bh, VOCAB >> 8
-    jz .lm_loop                 ; next token
-
-    mov bx, [es:di + R_BEST - R_MAX]
-    cmp bx, 2                   ; check for BOS or EOS
-    ret
-
-; Compute multi-head grouped-query attention for the current position.
-; Reads Q from R_QKV, K/V from the quantized KV cache.
-; Output is written into R_XB (one HEAD_DIM slice per head).
-attention:
+    ; Compute attention scores, softmax and weight sum of V (inlined)
     mov di, R_XB
     xor ax, ax
     mov cl, DIM * 2
@@ -692,16 +552,14 @@ attention:
     mov bp, HEADS-1             ; bp = h (head index, HEADS-1..0)
 .head_loop:
 
-    ; 1.QK dot products
-    ; For each past token t, compute a_t = dot(Q_h, K_t) * scale
-    ; and store in R_ATT[h][t]
-    call zero_di_jmp_get_pos_count ; process tokens t = 0..CUR_POS inclusive, DI = t
+    ; 1. QK dot products
+    call di_ratt_pos_count      ; process tokens t = 0..CUR_POS inclusive
 .t_loop:
     push cx                     ; save token counter
 
     ; load K vector for token T, KV head kvh = h/2
-    mov dx, KC_SEG_END
-    call call_set_seg_1024_jmp_get_kv_offset ; DS = K cache, BX = offset of K[t][kvh]
+    mov dx, KC_SEG_END - (R_ATT / 2)
+    call call_set_seg_1024_jmp_get_kv_offset ; DS = K cache - 0x400, BX = 0x4000 + offset
 
     ; Load Q vector for head h
     imul ax, bp, 32             ; h * 32
@@ -725,14 +583,10 @@ attention:
     xchg eax, ebp
     pop bp                      ; restore h
 
-    ; Dequantize: multiply by K scale for token t
-    call get_att_ptr            ; SI = &R_ATT[h][t], DX = t * 4
-    push si
-    push dx
-    mov dx, KS_SEG_END
-    call set_seg_128            ; DS = K scale cache for this layer
-    pop si
-    mov esi, [si]               ; esi = scale_kt
+    ; Dequantize: multiply by K scale for token t (DS:DI = KS[layer][t])
+    mov dx, KS_SEG_END - (R_ATT >> 4)
+    call set_seg_128            ; DS = K scale cache - 0x80
+    mov esi, [di]               ; esi = scale_kt
 
     call q16_mul_esi            ; eax = dot * scale_kt
 
@@ -740,35 +594,25 @@ attention:
     mov si, 23170
     call q16_mul_esi            ; eax = a_t (attention score, FP16.16)
 
-    ; store score in R_ATT[h][t]
-    pop si
-    mov [es:si], eax
-
-    inc di                      ; t++
+    ; store score in R_ATT[t] and advance DI += 4
+    stosd
     pop cx
     loop .t_loop
 
     ; 2. Softmax over attention scores
-    ; Converts raw R_ATT[h][0..pos] to probabilities
 .softmax:
-    xchg cx, di
-    call get_att_ptr            ; SI = &R_ATT[h][0]
-    xchg di, si
+    call di_ratt_pos_count
+    xor si, si                  ; sum = 0 (high word of ESI is 0 from scale_kt)
 
     ; Find max score
-    push di
-    push cx
 .max:
     scasd                       ; DI += 4, compare eax
     cmovl eax, [es:di-4]        ; new max
     loop .max
-    pop cx
-    pop di
 
 .max_found:
     ; Compute exp(x - max) for each score and accumulate sum
-    push di
-    push cx
+    call di_ratt_pos_count
 .s_exp:
     push eax                    ; save max
     sub eax, [es:di]            ; diff = max - x
@@ -784,36 +628,32 @@ attention:
     loop .s_exp
 
     ; Divide each exp by sum
-    pop cx
-    pop di
+    call di_ratt_pos_count
 .s_div:
     mov eax, [es:di]
     mul dword [fs:0]            ; edx:eax = exp value << 16 (exp_lut[0] == 65536)
     div esi                     ; eax = exp / sum (FP16.16)
     stosd                       ; store probability, DI += 4
     loop .s_div
+
     ; 3. Weighted sum of V
-    ; out[h] = sum over t of (attention[h][t] * V[t])
 .agg:
-    call zero_di_jmp_get_pos_count ; DI = t
+    call di_ratt_pos_count      ; DI = R_ATT + t*4
 .v_loop:
     push cx
 
     ; Load V vector for token t, KV head kvh = h/2
-    mov dx, VC_SEG_END
-    call call_set_seg_1024_jmp_get_kv_offset ; DS = V cache, BX = offset of V[t][kvh]
+    mov dx, VC_SEG_END - (R_ATT / 2)
+    call call_set_seg_1024_jmp_get_kv_offset ; DS = V cache - 0x400, BX = 0x4000 + offset
 
-    ; a_t = R_ATT[h][t]
-    call get_att_ptr            ; SI = &R_ATT[h][t]
-    es lodsd                    ; eax = a_t
+    ; a_t = R_ATT[t]
+    mov eax, [es:di]
 
-    ; Dequantize V: multiply a_t by V scale for token t
+    ; Dequantize V: multiply a_t by V scale for token t (DS:DI = VS[layer][t])
     push ds
-    push dx
-    mov dx, VS_SEG_END
-    call set_seg_128            ; DS = V scale cache for this layer
-    pop si                      ; t * 4 from get_att_ptr
-    imul dword [si]             ; multiply by scale_vt
+    mov dx, VS_SEG_END - (R_ATT >> 4)
+    call set_seg_128            ; DS = V scale cache - 0x80
+    imul dword [di]             ; multiply by scale_vt
     pop ds                      ; restore DS = VC_SEG
 
     call q16_shift              ; eax = a_scaled = a_t * scale_vt
@@ -833,14 +673,103 @@ attention:
     lodsd                       ; SI += 4, value is dead
     loop .v_mac
 
-    inc di                      ; t++
+    scasd                       ; DI += 4 (t++)
     pop cx
     loop .v_loop
 
     ; Next head
     dec bp
     jns .head_loop
-.done:
+
+    ; Project attention output back to DIM
+    mov ax, W_WO_S
+    mov cl, 0x10
+    mov di, R_XB
+    mov bh, R_XB2 >> 8
+    call do_matmul              ; R_XB2 = w_wo * R_XB
+
+    ; Residual connection
+    call vadd_rx                ; R_X += R_XB2
+
+    ; FFN
+
+    ; Normalize before FFN
+    mov ax, W_RMS_FFN + LAYERS * 16
+    call do_rmsnorm             ; R_XB = rmsnorm(R_X, w_rms_ffn[layer])
+
+    ; Project up to hidden dim
+    mov ax, W_W13_S
+    mov cl, 0x56
+    call do_matmul              ; R_HB = [gate | up] = w_w13 * R_XB
+
+    ; Apply SiLU gating (inlined)
+    mov di, R_HB                ; DI = gate vector
+    push di
+    mov si, R_HB+HIDDEN*4       ; SI = up vector
+    mov cl, HIDDEN
+.silu_lp:
+    mov eax, [es:di]            ; eax = gate[i] (FP16.16)
+    sar eax, 8                  ; byte offset into silu_lut
+    and al, 0xFC
+    add ah, 0x10
+    xchg ax, bx                 ; bx = silu_lut byte offset
+    es lodsd                    ; eax = up[i]
+    imul dword [fs:bx]          ; eax = up[i] * silu(gate[i])
+    call q16_shift              ; shift back to FP16.16
+    stosd                       ; gate[i] = res, DI += 4
+    loop .silu_lp
+    xchg di, bx
+    pop di
+
+    ; Project back down to DIM
+    mov ax, W_W2_S
+    mov cl, P_W2_Q_L >> 4
+    call do_matmul              ; R_XB = w_w2 * R_HB
+
+    ; Residual connection
+    call vadd_rx                ; R_X + R_XB
+
+    ; Go to next layer
+    add word [es:CUR_LAYER], 16
+    jnz .layer
+
+    ; Final normalization (CUR_LAYER == 0)
+    mov ax, W_RMS_FINAL
+    call zero_di_do_rmsnorm     ; R_X = rmsnorm(R_X, w_rms_final)
+
+    ; Compute logits and pick best token (use greedy argmax)
+    xor bx, bx                       ; BX = token index
+
+; logit computation: dot(R_X, embedding[i])
+.lm_loop:
+    call set_ds_token_emb
+
+    xor ebp, ebp                ; ebp dot accumulator
+    mov cl, DIM
+.dot:
+    lodsd                       ; eax = embedding[i][j], SI += 4
+    imul dword [es:di]          ; edx:eax = embedding[i][j] * R_X[j]
+    call q16_shift
+    add ebp, eax                ; accumulate
+    scasd                       ; DI += 4
+    loop .dot
+
+; argmax, just track the highest scoring token
+    cmp ebp, [es:di + R_MAX - DIM*4]
+    jle .skip_max
+.set_max:
+    xchg eax, ebp
+    stosd
+    xchg ax, bx
+    stosw
+    xchg ax, bx
+.skip_max:
+    inc bx
+    test bh, VOCAB >> 8
+    jz .lm_loop                 ; next token
+
+    mov bx, [es:di + R_BEST - R_MAX]
+    cmp bx, 2                   ; check for BOS or EOS
     ret
 
 _code_end:
