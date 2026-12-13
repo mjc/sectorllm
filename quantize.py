@@ -4,10 +4,10 @@ Changes vs upstream quantize.py:
   - Removed the 32-byte header, Q16.16 conversion (SCALE=65536), paragraph
     padding, and both 6 KB lookup tables (exp_lut, silu_lut); sectorllm.asm runs
     in x87 float32/80-bit arithmetic and computes exp() with f2xm1/fscale.
-  - Placed RoPE freq_cis first at 0x20000 (FS:0x0000) in (sin, cos) order
+  - Placed RoPE freq_cis first at 0x10000 (FS:0x0000) in (sin, cos) order
     (upstream stored (cos, sin) near the end of the file).
   - Combined float32 token embeddings (256 B) and NUL-terminated 16-byte strings
-    into fixed 17-paragraph (272 B) slots at 0x24000 for O(1) lookup (upstream
+    into fixed 17-paragraph (272 B) slots at 0x14000 for O(1) lookup (upstream
     stored a separate trailing tokenizer with scores that required linear scan).
   - Swapped control tokens 0 (<unk>) and 1 (<s> BOS) and cleared control strings
     0..2 to "" so BOS is token ID 0 (DX = 0 immediately after the disk load).
@@ -17,8 +17,8 @@ Changes vs upstream quantize.py:
   - Prefixed each Q8 matrix with [f32 scale, u16 cols|(residual<<8), u16 rows]
     instead of a trailing Q16.16 scale so matmul is self-describing and folds
     residual adds inline.
-  - Writes via a temp file + os.replace with an 896-sector cap matching the
-    boot sector's 14 * 64-sector disk load.
+  - Writes via a temp file + os.replace with a 1024-sector cap matching the
+    boot sector's 16 * 64-sector disk load.
 """
 
 import os
@@ -117,14 +117,14 @@ def main():
     tmp_dst = DST + ".tmp"
     try:
         with open(tmp_dst, "wb") as fout:
-            # 0x20000..0x23FFF: freq_cis (16 KB at FS:0x0000; no header or LUTs before it)
-            print(f"  {'freq_cis':<30}  f32  {len(freq):>8}  addr=0x{0x20000 + fout.tell():05X}")
+            # 0x10000..0x13FFF: freq_cis (16 KB at FS:0x0000; no header or LUTs before it)
+            print(f"  {'freq_cis':<30}  f32  {len(freq):>8}  addr=0x{0x10000 + fout.tell():05X}")
             fout.write(freq.tobytes())
             assert fout.tell() == 0x4000
 
-            # 0x24000..0x45FFF: 512 * 272 B (17 paragraphs/token: 256B f32 emb + 16B NUL str)
+            # 0x14000..0x35FFF: 512 * 272 B (17 paragraphs/token: 256B f32 emb + 16B NUL str)
             # Replaces upstream's separate Q16.16 token_embedding_table and trailing tokenizer.
-            print(f"  {'tok_table (emb+str)':<30}  blk  {vocab:>8}  addr=0x{0x20000 + fout.tell():05X}")
+            print(f"  {'tok_table (emb+str)':<30}  blk  {vocab:>8}  addr=0x{0x10000 + fout.tell():05X}")
             for idx, s in enumerate(tokens):
                 fout.write(token_emb[idx].astype("<f4").tobytes())
                 # Suppress printing for control tokens 0..2 (<unk>, <s>, </s>).
@@ -134,9 +134,9 @@ def main():
                 fout.write(slot + b"\x00" * (TOK_STR_BYTES - len(slot)))
             assert fout.tell() == 0x26000
 
-            # 0x46000..: layer-interleaved execution order (upstream grouped each tensor
+            # 0x36000..: layer-interleaved execution order (upstream grouped each tensor
             # across all 5 layers together and needed per-layer segment offsets in ASM).
-            layers_addr = 0x20000 + fout.tell()
+            layers_addr = 0x10000 + fout.tell()
             print(f"  {'layers[0..4]':<30}  blk  {nl:>8}  addr=0x{layers_addr:05X}")
             for l in range(nl):
                 fout.write(rms_att[l].astype("<f4").tobytes())
@@ -148,18 +148,18 @@ def main():
 
             # Trailing rms_final + Q8 lm_head immediately after layer 4's w2 so layer 4's
             # final `matmul_rx_and_norm` computes the logits with zero extra dispatch code.
-            print(f"  {'rms_final':<30}  f32  {dim:>8}  addr=0x{0x20000 + fout.tell():05X}")
+            print(f"  {'rms_final':<30}  f32  {dim:>8}  addr=0x{0x10000 + fout.tell():05X}")
             fout.write(rms_final.astype("<f4").tobytes())
 
-            print(f"  {'lm_head (Q8)':<30}  q8   {emb_q.size:>8}  addr=0x{0x20000 + fout.tell():05X}")
+            print(f"  {'lm_head (Q8)':<30}  q8   {emb_q.size:>8}  addr=0x{0x10000 + fout.tell():05X}")
             write_q8_layer(fout, emb_q, emb_s, vocab, dim)
 
         size, orig = os.path.getsize(tmp_dst), os.path.getsize(SRC_MODEL)
         sectors = (size + 511) // 512
         print(f"\nOriginal: {orig//1024}KB  Output: {size//1024}KB  ({100*size//orig}% of original)")
-        print(f"Total Sectors to load: {sectors} (max 896)")
-        # Guard against overflowing the boot sector's 14 * 64 = 896-sector load (0x20000..0x8FFFF).
-        assert sectors <= 896
+        print(f"Total Sectors to load: {sectors} (max 1024)")
+        # Guard against overflowing the boot sector's 16 * 64 = 1024-sector load (0x10000..0x8FFFF).
+        assert sectors <= 1024
         os.replace(tmp_dst, DST)
     except Exception:
         if os.path.exists(tmp_dst):

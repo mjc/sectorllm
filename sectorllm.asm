@@ -10,11 +10,11 @@
 ;; Written by: rdmsr
 ;;
 ;; Summary of architectural changes vs upstream (1,189 B across 3 sectors):
-;;   - Fits the entire engine into a single 512-byte boot sector (509 B code +
-;;     1 zero byte for GDT base[31:24] + 0xAA55), eliminating Stage 2 completely.
+;;   - Fits the entire engine into a single 512-byte boot sector (499 B code +
+;;     11 zero bytes including GDT base[31:24] + 0xAA55), eliminating Stage 2.
 ;;   - Switches arithmetic from Q16.16 fixed-point + exp/silu LUTs to hardware
 ;;     x87 float32/80-bit FPU (fsqrt RMSNorm, f2xm1/fscale exp for softmax & SiLU).
-;;   - Replaces 15 real-mode segment constants with FS=0x2000 (freq_cis + combined
+;;   - Replaces 15 real-mode segment constants with FS=0x1000 (freq_cis + combined
 ;;     17-paragraph emb/string table) and a flat 4 GB GS cursor (W_LAYERS) walking
 ;;     layer-interleaved weights in exact execution order.
 ;;   - Replaces two-pass R_ATT attention with single-pass online attention, fusing
@@ -24,7 +24,7 @@ bits 16
 org 0x7c00
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; Model parameters & memory map (DS = ES = 0x9000, FS = 0x2000, GS = 4GB)    ;;
+;; Model parameters & memory map (DS = ES = 0x9000, FS = 0x1000, GS = 4GB)    ;;
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ; Dropped unused upstream macros (DIM_LOG, SEQ, Q16_SHIFT_INLINE) because x87
 ; divides directly by c_dim=64 and RoPE indexes freq_cis without a SEQ macro.
@@ -40,13 +40,13 @@ org 0x7c00
 
 ; Simplified model layout vs upstream's 15 paragraph-aligned W_* segment macros:
 ;   - Removed the 32-byte model header and 6 KB exp/silu LUTs (MODEL_BASE=0x2002,
-;     P_LUT) so freq_cis starts directly at FS:0x0000 (physical 0x20000).
+;     P_LUT) so freq_cis starts directly at FS:0x0000 (physical 0x10000).
 ;   - Combined float32 embeddings (256 B) and NUL-terminated strings (16 B) into
 ;     17-paragraph (272 B) slots at S_TOK for O(1) lookup, removing VOCAB_PTR scan.
 ;   - Interleaved all layer tensors contiguously starting at flat address W_LAYERS
 ;     so GS:ESI streams weights monotonically without per-tensor segment math.
-%define S_TOK       0x2400      ; 0x24000..0x45FFF: 512 * 17 paras (256B f32 emb + 16B NUL str)
-%define W_LAYERS    0x46000     ; contiguous layers[0..4] + rms_final + lm_head
+%define S_TOK       0x1400      ; 0x14000..0x35FFF: 512 * 17 paras (256B f32 emb + 16B NUL str)
+%define W_LAYERS    0x36000     ; contiguous layers[0..4] + rms_final + lm_head
 
 ; Compacted scratch layout in DS = ES = 0x9000 vs upstream:
 ;   - Dropped R_XB2, R_MAX, R_BEST, CUR_LAYER, and R_ATT (argmax keeps best on x87
@@ -65,7 +65,7 @@ org 0x7c00
 
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; Boot sector (entire 509-byte engine; upstream Stage 2 at 0x7E00 removed)   ;;
+;; Boot sector (entire 499-byte engine; upstream Stage 2 at 0x7E00 removed)   ;;
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 entry:
     ; Changed vs upstream: dropped `cli`, `xor ax, ax`, segment zeroing, explicit
@@ -88,17 +88,18 @@ entry:
 
     ; Changed vs upstream: eliminated the static 16-byte `dap` table by pushing
     ; the DAP onto the zeroed stack, and start at LBA 1 (immediately after this
-    ; single 512 B boot sector) instead of LBA 3. Loads 14 * 64 = 896 sectors
-    ; (448 KB) into 0x20000..0x8FFFF, leaving FS = 0x2000 for freq_cis.
-    mov bp, 0x2000
-    mov fs, bp                  ; FS = 0x2000 (freq_cis at FS:0x0000)
+    ; single 512 B boot sector) instead of LBA 3. Relies on SeaBIOS BL=0 (`mov bh, 0x10`
+    ; sets BX=0x1000 in 2 B) and reuses AX=0x0010 both as DAP size and (via 1-byte
+    ; `xchg cx, ax`) as the 16-chunk loop count (16 * 64 = 1024 sectors: 0x10000..0x8FFFF).
+    mov bh, 0x10                ; BX = 0x1000 (BL == 0 at SeaBIOS entry)
+    mov fs, bx                  ; FS = 0x1000 (freq_cis at FS:0x0000)
     push 1                      ; LBA = 1
-    push bp                     ; target segment = 0x2000
+    push bx                     ; target segment = 0x1000
     push es                     ; target offset = 0x0000
     push DIM                    ; 64 sectors per read
     push ax                     ; DAP size = 0x0010
     mov si, sp
-    mov cl, 14                  ; 14 * 64 = 896 sectors (448 KB: 0x20000..0x8FFFF)
+    xchg cx, ax                 ; CX = 16 chunks (16 * 64 = 1024 sectors: 0x10000..0x8FFFF)
 .load:
     mov ah, 0x42
     int 0x13
@@ -162,31 +163,30 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     push esi                    ; save wo pointer (ESI already advanced past wqkv)
 
     ; Changed vs upstream `apply_rope`: replaced separate Q and K Q16.16 loops
-    ; with one backwards x87 loop over all 48 (x0, x1) pairs from K end (0x0378)
-    ; down to Q start (0x0200), using (sin, cos) pairs at FS:0x0000.
+    ; with one forwards x87 loop over all 48 (x0, x1) pairs from Q start (0x0200)
+    ; through K end (0x0380), using (sin, cos) pairs at FS:0x0000 and `call fstp_di`
+    ; to store [new_x0, new_x1] while advancing DI by +8.
+    ; `shr di, 1` turns DI=0x0400 (end of [Q,K,V]) into 0x0200 (R_Q) in 2 bytes.
     ; `imul ebx, [CUR_POS], 32` reads the 32-bit zero-extended CUR_POS (upper word
     ; in scratch RAM is 0) so EBX high word is cleared for KV cache indexing below.
-    add di, -128                ; DI: 0x0400 -> 0x0380 (skip V, walk K then Q)
+    shr di, 1                   ; DI: 0x0400 -> 0x0200 = R_Q!
     mov cl, (HEADS + KV_HEADS) * 4
     imul ebx, [CUR_POS], 32     ; dword [CUR_POS] has high word 0 -> EBX = CUR_POS * 32!
 .rope_p:
-    sub di, 8
     mov si, di
     and si, 31                  ; (pair % 4) * 8 since R_Q=0x0200 is 32B-aligned
-    fld dword [fs:bx + si]      ; sin
-    fld dword [fs:bx + si + 4]  ; cos, sin
-    fld dword [di]              ; x0, cos, sin
-    fld dword [di + 4]          ; x1, x0, cos, sin
-    fld st1                     ; x0, x1, x0, cos, sin
-    fmul st0, st3               ; x0*cos, x1, x0, cos, sin
-    fld st1                     ; x1, x0*cos, x1, x0, cos, sin
-    fmul st0, st5               ; x1*sin, x0*cos, x1, x0, cos, sin
-    fsubp                       ; new_x0, x1, x0, cos, sin
-    fstp dword [di]             ; x1, x0, cos, sin
-    fmulp st2, st0              ; x0, x1*cos, sin
-    fmulp st2, st0              ; x1*cos, x0*sin
-    faddp                       ; new_x1
-    fstp dword [di + 4]
+    fld dword [di]              ; x0
+    fld dword [fs:bx + si]      ; sin, x0
+    fmul st1, st0               ; sin, x0*sin
+    fmul dword [di + 4]         ; x1*sin, x0*sin
+    fld dword [fs:bx + si + 4]  ; cos, x1*sin, x0*sin
+    fld dword [di]              ; x0, cos, x1*sin, x0*sin
+    fmul st0, st1               ; x0*cos, cos, x1*sin, x0*sin
+    fsubrp st2, st0             ; cos, new_x0, x0*sin
+    fmul dword [di + 4]         ; x1*cos, new_x0, x0*sin
+    faddp st2, st0              ; new_x0, new_x1
+    call fstp_di                ; [di] = new_x0, DI += 4
+    call fstp_di                ; [di] = new_x1, DI += 4
     loop .rope_p
 
     ; Changed vs upstream `cache_kv` + `get_kv_ptr`: K and V are contiguous in
@@ -232,9 +232,8 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     call next_kv_bx_cx          ; ESI += 96 -> &V[l][t][kvh]; BX = DI = &R_XB[h], CL = 8
 .v_mac:
     call fld_gs_esi
-    fmul st0, st1
     test dx, dx                 ; overwrite R_XB[h] on t=0, accumulate on t>0
-    call fstp_add_di
+    call fmul_fstp_add_di
     loop .v_mac
     fstp st0                    ; pop w
     call next_kv_bx_cx          ; ESI += 96 -> &K[l][t+1][kvh]; BX = DI = &R_XB[h], CL = 8
@@ -366,18 +365,18 @@ matmul:
     call fmul_bx_add
     loop .dot
     pop bx
-    fmul st0, st1
     test dh, dh
-    call fstp_add_di
+    call fmul_fstp_add_di
     dec bp
     jnz .row
     fstp st0
     ret
 
 ; Changed vs upstream: unified store helper shared by .v_mac, matmul, .v_div,
-; .silu, and rmsnorm.norm. Uses `db 0x3D` (`cmp ax, 0xF1D8`) to swallow the
-; 2-byte `fdiv st0, st1` opcode when falling through from `fadd dword [di]`.
-fstp_add_di:
+; .silu, .rope_p, and rmsnorm.norm. `fmul st0, st1` preserves ZF from the caller's
+; `test`, and `db 0x3D` (`cmp ax, 0xF1D8`) swallows `fdiv st0, st1` on fallthrough.
+fmul_fstp_add_di:
+    fmul st0, st1
     jz fstp_di
     fadd dword [di]
     db 0x3D                     ; cmp ax, 0xF1D8: swallows `fdiv st0, st1` on fallthrough!
