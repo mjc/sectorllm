@@ -110,9 +110,9 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
 
     mov esi, W_LAYERS
     mov byte [KV_PTR + 3], LAYERS ; KV_PTR = 0x05000000 -> 0x01000000 (80..16 MB)
+    call do_rmsnorm_matmul      ; Layer 0: R_XB = rmsnorm(R_X), [V, K, Q] -> 0x0200..0x03FF; DI = 0x0400
 
 .layer:
-    call do_rmsnorm_matmul      ; R_XB = rmsnorm(R_X), [V, K, Q] -> 0x0200..0x03FF; DI = 0x0400, ESI -> wo
     push esi                    ; save wo pointer
 
     ; Single-loop backwards RoPE in-place on Q and K (0x03F8 down to 0x0280, 48 pairs)
@@ -198,12 +198,9 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     dec bp
     jns .att_h
 
-    ; WO + residual directly into R_X (BX is already 0x0100 = R_XB from final h=0 att_tail!)
+    ; WO + residual -> R_X, then FFN RMSNorm + W13 -> R_HB (BX = 0x0100 = R_XB from att_tail!)
     pop esi                     ; wo[l]
-    call matmul_rx              ; R_X += wo * R_XB; DI = R_XB, ESI = rms_ffn[l]
-
-    ; FFN: RMSNorm + W13
-    call do_rmsnorm_matmul      ; R_HB = w13 * rmsnorm(R_X); BX = R_XB, ESI = w2[l]
+    call matmul_rx_and_norm     ; R_X += wo * R_XB; R_HB = w13 * rmsnorm(R_X); BX = R_XB, ESI = w2[l]
 
     ; SiLU gating (BX: 0x0100 -> 0x0200 = R_HB, preserved for W2!)
     inc bh
@@ -222,16 +219,13 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     scasd
     loop .silu
 
-    ; W2 + residual directly into R_X (BX is still R_HB!)
-    call matmul_rx              ; R_X += w2 * R_HB; DI = R_XB, ESI = next layer
+    ; W2 + residual -> R_X, then next layer's RMSNorm + WQKV (or final RMSNorm + LM head on l=4!)
+    call matmul_rx_and_norm     ; l<4: [V,K,Q] DI=0x0400; l=4: logits DI=0x0A00, BX=0x0100
 
     dec byte [KV_PTR + 3]       ; 5 -> 4 -> 3 -> 2 -> 1 -> 0
     jnz .layer
 
-    ; Final RMSNorm + LM head (lm_head immediately follows rms_final!)
-    call do_rmsnorm_matmul      ; logits -> 0x0200..0x0A00, BX = 0x0100, DI = 0x0A00
-
-    ; Greedy argmax backwards over logits[511..0]
+    ; Greedy argmax backwards over logits[511..0] (BX = 0x0100, DI = 0x0A00 from final call!)
     dec bl                      ; BX: 0x0100 -> 0x01FF = VOCAB - 1!
     fld dword [di - 4]          ; best = logits[511]
 .arg:
@@ -252,7 +246,10 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     jmp .gen_loop
 
 
-; Pack do_rmsnorm_matmul + matmul + helpers cleanly to fill boot sector (510/510 B!)
+; Pack matmul_rx_and_norm + do_rmsnorm_matmul + matmul + helpers cleanly to 510/510 B!
+matmul_rx_and_norm:
+    xor di, di
+    call matmul                 ; residual matmul into R_X; leaves DI = R_XB, ESI = next rms
 do_rmsnorm_matmul:
     xor bx, bx                  ; R_X
     mov cl, DIM
@@ -273,9 +270,6 @@ do_rmsnorm_matmul:
     scasd
     loop .norm
     fstp st0
-    db 0x3D                     ; cmp ax, 0xFF31: swallows `xor di, di` on fallthrough!
-matmul_rx:
-    xor di, di
 matmul:
     call fld_gs_esi             ; scale
     a32 gs lodsw                ; cols | (residual_flag << 8)
@@ -337,6 +331,9 @@ f_exp:
     fstp st1
     ret
 
+c_inv_sqrt8:
+    dd 0x3eb504f3               ; 1 / sqrt(8)
+
 %assign bootsector_size $ - $$
 %warning boot sector is bootsector_size bytes.
 times 510 - ($ - $$) db 0
@@ -360,11 +357,8 @@ fld_gs_esi:
     a32 gs lodsd
     ret
 
-c_inv_sqrt8:
-    dd 0x3eb504f3               ; 1 / sqrt(8)
-
 ; Overlapped GDT descriptor + single 4GB flat data descriptor (entry 2, DPL=3)
-; gdt_desc limit = last 2 bytes of c_inv_sqrt8 (0x3EB5 >= 23);
+; gdt_desc limit = last 2 bytes of fld_gs_esi (0xC3AD >= 23);
 ; byte 7 (base[31:24]) = 0x00 from trailing Stage 2 zero padding.
 gdt_desc equ $ - 2
 gdt:
