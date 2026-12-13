@@ -74,43 +74,50 @@ def main():
     freq = np.empty(len(cos) + len(sin), dtype="<f4")
     freq[0::2], freq[1::2] = sin, cos
 
-    with open(DST, "wb") as fout:
-        # 0x20000..0x23FFF: freq_cis (16 KB, FS:0x0000)
-        print(f"  {'freq_cis':<30}  f32  {len(freq):>8}  addr=0x{0x20000 + fout.tell():05X}")
-        fout.write(freq.tobytes())
-        assert fout.tell() == 0x4000
+    tmp_dst = DST + ".tmp"
+    try:
+        with open(tmp_dst, "wb") as fout:
+            # 0x20000..0x23FFF: freq_cis (16 KB, FS:0x0000)
+            print(f"  {'freq_cis':<30}  f32  {len(freq):>8}  addr=0x{0x20000 + fout.tell():05X}")
+            fout.write(freq.tobytes())
+            assert fout.tell() == 0x4000
 
-        # 0x24000..0x45FFF: 512 * 272 B (17 paragraphs/token: 256B f32 emb + 16B NUL string)
-        print(f"  {'tok_table (emb+str)':<30}  blk  {vocab:>8}  addr=0x{0x20000 + fout.tell():05X}")
-        for idx, s in enumerate(tokens):
-            fout.write(token_emb[idx].astype("<f4").tobytes())
-            raw = b"" if idx <= 2 else s.encode("utf-8")
-            slot = raw + b"\x00"
-            assert len(slot) <= TOK_STR_BYTES, f"Token too long: {s!r}"
-            fout.write(slot + b"\x00" * (TOK_STR_BYTES - len(slot)))
-        assert fout.tell() == 0x26000
+            # 0x24000..0x45FFF: 512 * 272 B (17 paragraphs/token: 256B f32 emb + 16B NUL string)
+            print(f"  {'tok_table (emb+str)':<30}  blk  {vocab:>8}  addr=0x{0x20000 + fout.tell():05X}")
+            for idx, s in enumerate(tokens):
+                fout.write(token_emb[idx].astype("<f4").tobytes())
+                raw = b"" if idx <= 2 else s.encode("utf-8")
+                slot = raw + b"\x00"
+                assert len(slot) <= TOK_STR_BYTES, f"Token too long: {s!r}"
+                fout.write(slot + b"\x00" * (TOK_STR_BYTES - len(slot)))
+            assert fout.tell() == 0x26000
 
-        layers_addr = 0x20000 + fout.tell()
-        print(f"  {'layers[0..4]':<30}  blk  {nl:>8}  addr=0x{layers_addr:05X}")
-        for l in range(nl):
-            fout.write(rms_att[l].astype("<f4").tobytes())
-            write_q8_layer(fout, wqkv_q[l], wqkv_s, dim + 2 * kvd, dim)
-            write_q8_layer(fout, wo_q[l], wo_s, dim, dim, residual=True)
-            fout.write(rms_ffn[l].astype("<f4").tobytes())
-            write_q8_layer(fout, w13_q[l], w13_s, 2 * hidden, dim)
-            write_q8_layer(fout, w2_q[l], w2_s, dim, hidden, residual=True)
+            layers_addr = 0x20000 + fout.tell()
+            print(f"  {'layers[0..4]':<30}  blk  {nl:>8}  addr=0x{layers_addr:05X}")
+            for l in range(nl):
+                fout.write(rms_att[l].astype("<f4").tobytes())
+                write_q8_layer(fout, wqkv_q[l], wqkv_s, dim + 2 * kvd, dim)
+                write_q8_layer(fout, wo_q[l], wo_s, dim, dim, residual=True)
+                fout.write(rms_ffn[l].astype("<f4").tobytes())
+                write_q8_layer(fout, w13_q[l], w13_s, 2 * hidden, dim)
+                write_q8_layer(fout, w2_q[l], w2_s, dim, hidden, residual=True)
 
-        print(f"  {'rms_final':<30}  f32  {dim:>8}  addr=0x{0x20000 + fout.tell():05X}")
-        fout.write(rms_final.astype("<f4").tobytes())
+            print(f"  {'rms_final':<30}  f32  {dim:>8}  addr=0x{0x20000 + fout.tell():05X}")
+            fout.write(rms_final.astype("<f4").tobytes())
 
-        print(f"  {'lm_head (Q8)':<30}  q8   {emb_q.size:>8}  addr=0x{0x20000 + fout.tell():05X}")
-        write_q8_layer(fout, emb_q, emb_s, vocab, dim)
+            print(f"  {'lm_head (Q8)':<30}  q8   {emb_q.size:>8}  addr=0x{0x20000 + fout.tell():05X}")
+            write_q8_layer(fout, emb_q, emb_s, vocab, dim)
 
-    size, orig = os.path.getsize(DST), os.path.getsize(SRC_MODEL)
-    sectors = (size + 511) // 512
-    print(f"\nOriginal: {orig//1024}KB  Output: {size//1024}KB  ({100*size//orig}% of original)")
-    print(f"Total Sectors to load: {sectors} (max 896)")
-    assert sectors <= 896
+        size, orig = os.path.getsize(tmp_dst), os.path.getsize(SRC_MODEL)
+        sectors = (size + 511) // 512
+        print(f"\nOriginal: {orig//1024}KB  Output: {size//1024}KB  ({100*size//orig}% of original)")
+        print(f"Total Sectors to load: {sectors} (max 896)")
+        assert sectors <= 896
+        os.replace(tmp_dst, DST)
+    except Exception:
+        if os.path.exists(tmp_dst):
+            os.remove(tmp_dst)
+        raise
 
 
 if __name__ == "__main__":

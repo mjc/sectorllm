@@ -174,8 +174,7 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     mov bh, R_Q >> 8            ; BX = &Q[h], CL = HEAD_DIM (from set_att_dx / next_kv_t)
     fldz                        ; dot, sum
 .qk_d:
-    call fld_gs_fmul_bx
-    faddp
+    call fld_gs_fmul_bx_add
     loop .qk_d
     fmul dword [cs:c_inv_sqrt8]
     call f_exp                  ; exp(score), sum
@@ -269,15 +268,15 @@ do_rmsnorm_matmul:
     fldz
 .sum:
     fld dword [bx]
-    call fmul_bx
-    faddp
+    call fmul_bx_add
     loop .sum
     fidiv word [cs:c_dim]       ; divide by DIM (64)
     fsqrt
     xor bx, bx                  ; R_X
     mov cl, DIM
 .norm:
-    call fld_gs_fmul_bx
+    fldz                        ; 0.0 + w[i]*x[i] -> lets us share fld_gs_fmul_bx_add!
+    call fld_gs_fmul_bx_add
     fdiv st0, st1
     fstp dword [di]
     scasd
@@ -299,8 +298,7 @@ matmul:
     push ax
     fild word [esp]
     pop ax
-    call fmul_bx
-    faddp
+    call fmul_bx_add
     loop .dot
     pop bx
     fmul st0, st1
@@ -314,37 +312,6 @@ matmul:
     jnz .row
     fstp st0
     ret
-
-f_exp:
-    fldl2e
-    fmulp
-    fld st0
-    frndint
-    fsub st1, st0
-    fxch
-    f2xm1
-    fld1
-    faddp
-    fscale
-    fstp st1
-    ret
-
-fld_gs_fmul_bx:
-    call fld_gs_esi
-fmul_bx:
-    fmul dword [bx]
-    add bx, 4
-    ret
-
-%assign bootsector_size $ - $$
-%warning boot sector is bootsector_size bytes.
-times 510 - ($ - $$) db 0
-dw 0xAA55
-
-
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; Stage 2                                                                    ;;
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 set_att_dx:
     mov di, R_ATT
@@ -364,6 +331,38 @@ att_tail:
 fld_gs_esi:
     fld dword [gs:esi]
     a32 gs lodsd
+    ret
+
+%assign bootsector_size $ - $$
+%warning boot sector is bootsector_size bytes.
+times 510 - ($ - $$) db 0
+dw 0xAA55
+
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Stage 2                                                                    ;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+f_exp:
+    fldl2e
+    fmulp
+    fld st0
+    frndint
+    fsub st1, st0
+    fxch
+    f2xm1
+    fld1
+    faddp
+    fscale
+    fstp st1
+    ret
+
+fld_gs_fmul_bx_add:
+    call fld_gs_esi
+fmul_bx_add:
+    fmul dword [bx]
+    add bx, 4
+    faddp
     ret
 
 c_inv_sqrt8:
