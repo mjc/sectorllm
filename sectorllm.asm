@@ -64,7 +64,7 @@ entry:
     ; Build DAP on stack and load model from LBA 2
     mov bp, 0x2000
     mov fs, bp                  ; FS = 0x2000 (freq_cis at FS:0x0000)
-    push 2                      ; LBA = 2 (right after 1024B engine image)
+    push cx                     ; LBA = 2 (CX is still 0x0002 from stage-2 read!)
     push bp                     ; target segment = 0x2000
     push es                     ; target offset = 0x0000
     push DIM                    ; 64 sectors per read
@@ -171,9 +171,7 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     push esi                    ; save &V[l][0][kvh] for V loop
     sub si, -128                ; &K[l][0][kvh] = &V[l][0][kvh] + 128 (never wraps!)
 .qk_t:
-    imul bx, bp, 32
-    mov bh, R_Q >> 8            ; BX = &Q[h]
-    mov cl, HEAD_DIM            ; CH is always 0
+    mov bh, R_Q >> 8            ; BX = &Q[h], CL = HEAD_DIM (from set_att_dx / next_kv_t)
     fldz                        ; dot, sum
 .qk_d:
     call fld_gs_fmul_bx
@@ -184,7 +182,6 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     fadd st1, st0               ; sum += exp
     fstp dword [di]             ; R_ATT[t] = exp
     call next_kv_t
-    dec dx
     jnz .qk_t
 
     ; 2. Fused softmax div + weighted sum of V
@@ -193,9 +190,7 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
 .v_t:
     fld dword [di]
     fdiv st0, st1               ; prob, sum
-    imul bx, bp, 32
-    mov bh, R_XB >> 8           ; BX = &R_XB[h]
-    mov cl, HEAD_DIM
+    mov bh, R_XB >> 8           ; BX = &R_XB[h], CL = HEAD_DIM (from set_att_dx / next_kv_t)
 .v_mac:
     call fld_gs_esi
     fmul st0, st1
@@ -205,7 +200,6 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     loop .v_mac
     fstp st0                    ; pop prob
     call next_kv_t
-    dec dx
     jnz .v_t
     fstp st0                    ; pop sum
 
@@ -214,7 +208,7 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
 
     ; WO + residual directly into R_X
     pop esi                     ; wo[l]
-    xor bl, bl                  ; BH is already R_XB >> 8 (1) from final head h=0!
+    inc bh                      ; BX was 0x0000 (h=0 * 32) from att_tail -> 0x0100 = R_XB!
     xor di, di
     call matmul                 ; R_X += wo * R_XB; DI = R_XB, ESI = rms_ffn[l]
 
@@ -321,28 +315,6 @@ matmul:
     fstp st0
     ret
 
-fld_gs_fmul_bx:
-    call fld_gs_esi
-fmul_bx:
-    fmul dword [bx]
-    add bx, 4
-    ret
-
-next_kv_t:
-    add esi, 256 - 32
-    scasd
-    ret
-
-%assign bootsector_size $ - $$
-%warning boot sector is bootsector_size bytes.
-times 510 - ($ - $$) db 0
-dw 0xAA55
-
-
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; Stage 2                                                                    ;;
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-
 f_exp:
     fldl2e
     fmulp
@@ -357,10 +329,36 @@ f_exp:
     fstp st1
     ret
 
+fld_gs_fmul_bx:
+    call fld_gs_esi
+fmul_bx:
+    fmul dword [bx]
+    add bx, 4
+    ret
+
+%assign bootsector_size $ - $$
+%warning boot sector is bootsector_size bytes.
+times 510 - ($ - $$) db 0
+dw 0xAA55
+
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Stage 2                                                                    ;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
 set_att_dx:
     mov di, R_ATT
     mov dx, [CUR_POS]
     inc dx
+    inc dx
+    jmp short att_tail
+next_kv_t:
+    add esi, 256 - 32
+    scasd
+att_tail:
+    imul bx, bp, 32
+    mov cl, HEAD_DIM
+    dec dx
     ret
 
 fld_gs_esi:
