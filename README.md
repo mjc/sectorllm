@@ -1,7 +1,7 @@
 # sectorllm
 >  The world's smallest llama2 inference engine
 
-A complete Llama2 inference engine that fits in a single 512-byte boot sector (498 bytes of x86/x87 assembly in 16-bit real mode with an unreal-mode `GS` segment).
+A complete Llama2 inference engine that fits in a single 512-byte boot sector (502 bytes of x86/x87 assembly in 16-bit real mode with an unreal-mode `GS` segment).
 It boots directly from disk, loads a quantized model, and generates text before any operating system loads.
 
 ![image](image.png)
@@ -43,7 +43,7 @@ make QEMU_ACCEL=kvm:tcg screenshot
 
 The boot sector loads the model data from disk into high memory, then runs a full transformer forward pass for each token.
 
-A python script (`quantize.py`) packs the model into a flat binary format with no lookup tables: RoPE `(sin, cos)` pairs (`freq_cis`) and 17-paragraph token entries (float32 embeddings plus NUL-terminated strings, with control tokens 0 and 1 swapped so BOS is token 0) sit at `FS` (`0x10000`), followed by contiguous layer-interleaved weights (`rms_att`, fused `wqkv`, `wo`, `rms_ffn`, fused `w13`, `w2`, ending at `rms_final` and int8-quantized `lm_head`) with `[f32 scale, u16 cols, u16 rows]` headers.
+A python script (`quantize.py`) packs the model into a flat binary format with no lookup tables: RoPE `(sin, cos)` pairs (`freq_cis`) and 17-paragraph token entries (float32 embeddings plus NUL-terminated strings, with control tokens 0 and 1 swapped so BOS is token 0) sit at `FS` (`0x10000`), followed by contiguous layer-interleaved weights (`rms_att`, fused `wqkv`, `wo`, `rms_ffn`, fused `w13`, `w2`, ending at `rms_final` and int8-quantized `lm_head`) with `[f32 scale, u8 cols, u16 rows]` headers.
 
 Inference runs in 80-bit/float32 x87 FPU arithmetic (`fsqrt` for RMSNorm, `f2xm1`/`fscale` for softmax `exp` and SiLU, and in-place residual accumulation in `matmul`). The CPU enters unreal mode (`GS` = 4 GB flat segment) so contiguous weights and the unquantized float32 KV cache are addressed directly without segment switching.
 

@@ -14,9 +14,9 @@ Changes vs upstream quantize.py:
   - Interleaved layer weights in exact forward execution order (rms_att, wqkv,
     wo, rms_ffn, w13, w2, ending with rms_final and Q8 lm_head) for monotonic
     flat GS:ESI streaming instead of per-tensor real-mode segments.
-  - Prefixed each Q8 matrix with [f32 scale, u16 cols|(residual<<8), u16 rows]
-    instead of a trailing Q16.16 scale so matmul is self-describing and folds
-    residual adds inline.
+  - Prefixed each Q8 matrix with [f32 scale, u8 cols, u16 rows] instead of a
+    trailing Q16.16 scale so matmul reads tensor scale and shape directly from
+    the stream (residual accumulation is determined purely in assembly).
   - Writes via a temp file + os.replace with a 1024-sector cap matching the
     boot sector's 16 * 64-sector disk load.
 """
@@ -45,15 +45,14 @@ def quantize_q8(arr):
     return q, float(scale)
 
 
-def write_q8_layer(fout, q_layer, scale, rows, cols, residual=False):
-    # Changed vs upstream: prepend [f32 scale, u16 cols|(residual<<8), u16 rows]
-    # before each layer's int8 payload (upstream appended one Q16.16 scale after
-    # all 5 layers and passed shape/residual flags in assembly registers).
+def write_q8_layer(fout, q_layer, scale, rows, cols):
+    # Changed vs upstream: prepend [f32 scale, u8 cols, u16 rows] before each
+    # layer's int8 payload (upstream appended one Q16.16 scale after all 5 layers
+    # and passed shape arguments in assembly registers).
     data = q_layer.tobytes()
     assert len(data) == rows * cols
     assert cols < 256
-    cols_hdr = cols | (0x0100 if residual else 0)
-    fout.write(struct.pack("<fHH", scale, cols_hdr, rows))
+    fout.write(struct.pack("<fBH", scale, cols, rows))
     fout.write(data)
 
 
@@ -141,10 +140,10 @@ def main():
             for l in range(nl):
                 fout.write(rms_att[l].astype("<f4").tobytes())
                 write_q8_layer(fout, wqkv_q[l], wqkv_s, dim + 2 * kvd, dim)
-                write_q8_layer(fout, wo_q[l], wo_s, dim, dim, residual=True)
+                write_q8_layer(fout, wo_q[l], wo_s, dim, dim)
                 fout.write(rms_ffn[l].astype("<f4").tobytes())
                 write_q8_layer(fout, w13_q[l], w13_s, 2 * hidden, dim)
-                write_q8_layer(fout, w2_q[l], w2_s, dim, hidden, residual=True)
+                write_q8_layer(fout, w2_q[l], w2_s, dim, hidden)
 
             # Trailing rms_final + Q8 lm_head immediately after layer 4's w2 so layer 4's
             # final `matmul_rx_and_norm` computes the logits with zero extra dispatch code.

@@ -10,8 +10,8 @@
 ;; Written by: rdmsr
 ;;
 ;; Summary of architectural changes vs upstream (1,189 B across 3 sectors):
-;;   - Fits the entire engine into a single 512-byte boot sector (498 B code +
-;;     12 zero bytes including GDT base[31:24] + 0xAA55), eliminating Stage 2.
+;;   - Fits the entire engine into a single 512-byte boot sector (502 B code +
+;;     8 zero bytes including GDT base[31:24] + 0xAA55), eliminating Stage 2.
 ;;   - Switches arithmetic from Q16.16 fixed-point + exp/silu LUTs to hardware
 ;;     x87 float32/80-bit FPU (fsqrt RMSNorm, f2xm1/fscale exp for softmax & SiLU).
 ;;   - Replaces 15 real-mode segment constants with FS=0x1000 (freq_cis + combined
@@ -65,7 +65,7 @@ org 0x7c00
 
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; Boot sector (entire 498-byte engine; upstream Stage 2 at 0x7E00 removed)   ;;
+;; Boot sector (entire 502-byte engine; upstream Stage 2 at 0x7E00 removed)   ;;
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 entry:
     ; Changed vs upstream: dropped `cli`, `xor ax, ax`, segment zeroing, explicit
@@ -316,8 +316,11 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
 ; Changed vs upstream: replaces separate `do_matmul` + `vadd_rx` + `do_rmsnorm`
 ; + `do_matmul` calls with one fallthrough chain:
 ;   matmul_rx_and_norm -> do_rmsnorm_matmul -> matmul
+; Residual accumulation is controlled entirely in assembly via CF (`stc` for
+; residual projections into R_X, `clc` for non-residual projections).
 matmul_rx_and_norm:
     xor di, di
+    stc                         ; CF = 1 -> accumulate residual into R_X
     call matmul                 ; residual matmul into R_X; leaves DI = R_XB, ESI = next rms
 do_rmsnorm_matmul:
     ; Changed vs upstream `rmsnorm` + `inv_sqrt`: replaced Q16.16 Newton-Raphson
@@ -341,15 +344,17 @@ do_rmsnorm_matmul:
     call fdiv_fstp_di
     loop .norm
     fstp st0
+    clc                         ; CF = 0 -> overwrite output buffer
 matmul:
-    ; Changed vs upstream `do_matmul` + `matmul`: reads [f32 scale, u16 cols|res,
+    ; Changed vs upstream `do_matmul` + `matmul`: reads [f32 scale, u8 cols,
     ; u16 rows] directly from GS:ESI instead of taking segment/shape arguments in
     ; registers and loading a trailing Q16.16 scale. Converts signed int8 weights
     ; via stack `fild word [esp]`, multiplies by scale, and folds residual `vadd`
-    ; inline whenever DH != 0 (bit 8 of cols header, set on wo and w2).
-    call fld_gs_esi             ; scale
-    a32 gs lodsw                ; cols | (residual_flag << 8)
-    xchg dx, ax
+    ; inline whenever CF was set by `matmul_rx_and_norm` (captured in DH via `sbb`).
+    call fld_gs_esi             ; scale (a32 gs lodsd preserves CF!)
+    sbb ah, ah                  ; AH = 0xFF if residual (CF=1), 0x00 otherwise
+    a32 gs lodsb                ; AL = cols (preserves AH)
+    xchg dx, ax                 ; DL = cols, DH = residual mask
     a32 gs lodsw                ; rows
     xchg bp, ax
 .row:
