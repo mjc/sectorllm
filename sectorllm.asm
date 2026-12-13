@@ -84,15 +84,15 @@ org 0x7c00
 entry:
     xchg sp, ax
 
-    ; Load stage2
+    ; Load stage2 (1 sector)
     mov bh, 0x7E
-    mov ax, 0x0202              ; AH=02 read, AL=2 sectors
+    mov ax, 0x0201              ; AH=02 read, AL=1 sector
     mov cl, 2                   ; assume CH=0, sector 2
     int 0x13
     mov bp, MODEL_BASE          ; LUT segment
     mov fs, bp
     ; Build the DAP on the stack using zero registers that survive the CHS read.
-    push 3
+    push 2
     push bp
     push es
     push 64
@@ -545,4 +545,4 @@ q16_shift:
 _code_end:
 %assign code_size _code_end - $$
 %warning The total code is code_size bytes.
-times 1536-($-$$) db 0
+times 1024-($-$$) db 0
