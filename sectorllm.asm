@@ -489,11 +489,13 @@ matmul:
     jmp short advance_w_ptr
 
 quant_kv_cache:
+    xchg di, si                 ; DI = CUR_POS * 32 (left by RoPE)
+    shr di, 3                   ; DI = CUR_POS * 4
     mov si, R_QKV + DIM*4
     mov ax, KS_SEG_END
     call .quant
     mov ax, VS_SEG_END
- .quant:
+.quant:
     push ax
     mov cl, KV_DIM
     push si
@@ -516,12 +518,11 @@ quant_kv_cache:
 
     pop dx
     call set_seg_128
-    imul bx, [es:CUR_POS], 4
-    mov [bx], bp
+    mov [di], bp
 
     sub dh, 3
     call set_seg_1024
-    shl bx, 3
+    imul bx, di, 8
     mov cl, KV_DIM
 .q_lp:
     es lodsd
