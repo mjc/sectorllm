@@ -179,8 +179,7 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     call set_att_dx
 .v_t:
     fld dword [di]
-    fdiv st0, st1               ; prob, sum
-    mov bh, R_XB >> 8           ; BX = &R_XB[h], CL = HEAD_DIM (from set_att_dx / next_kv_t)
+    fdiv st0, st1               ; prob, sum (BX = &R_XB[h], CL = HEAD_DIM from att_tail!)
 .v_mac:
     call fld_gs_esi
     fmul st0, st1
@@ -199,9 +198,8 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     dec bp
     jns .att_h
 
-    ; WO + residual directly into R_X
+    ; WO + residual directly into R_X (BX is already 0x0100 = R_XB from final h=0 att_tail!)
     pop esi                     ; wo[l]
-    inc bh                      ; BX was 0x0000 (h=0 * 32) from att_tail -> 0x0100 = R_XB!
     call matmul_rx              ; R_X += wo * R_XB; DI = R_XB, ESI = rms_ffn[l]
 
     ; FFN: RMSNorm + W13
@@ -320,36 +318,10 @@ next_kv_t:
     scasd
 att_tail:
     imul bx, bp, 32
+    inc bh                      ; BX = R_XB + bp * 32
     mov cl, HEAD_DIM
     dec dx
     ret
-
-fld_gs_esi:
-    fld dword [gs:esi]
-    a32 gs lodsd
-    ret
-
-c_inv_sqrt8:
-    dd 0x3eb504f3               ; 1 / sqrt(8)
-
-; Overlapped GDT descriptor + single 4GB flat data descriptor (entry 2, DPL=3)
-; gdt_desc limit = last 2 bytes of c_inv_sqrt8 (0x3EB5 >= 23);
-; byte 7 (base[31:24]) = 0x00 from byte 509 zero-pad before 0xAA55!
-gdt_desc equ $ - 2
-gdt:
-    dw gdt - 16
-    db 0, 0, 0
-    db 0xF2, 0xCF
-
-%assign bootsector_size $ - $$
-%warning boot sector is bootsector_size bytes.
-times 510 - ($ - $$) db 0
-dw 0xAA55
-
-
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; Stage 2                                                                    ;;
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 f_exp:
     fldl2e
@@ -365,6 +337,16 @@ f_exp:
     fstp st1
     ret
 
+%assign bootsector_size $ - $$
+%warning boot sector is bootsector_size bytes.
+times 510 - ($ - $$) db 0
+dw 0xAA55
+
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Stage 2                                                                    ;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
 fld_gs_fmul_bx_add:
     call fld_gs_esi
 fmul_bx_add:
@@ -372,6 +354,23 @@ fmul_bx_add:
     add bx, 4
     faddp
     ret
+
+fld_gs_esi:
+    fld dword [gs:esi]
+    a32 gs lodsd
+    ret
+
+c_inv_sqrt8:
+    dd 0x3eb504f3               ; 1 / sqrt(8)
+
+; Overlapped GDT descriptor + single 4GB flat data descriptor (entry 2, DPL=3)
+; gdt_desc limit = last 2 bytes of c_inv_sqrt8 (0x3EB5 >= 23);
+; byte 7 (base[31:24]) = 0x00 from trailing Stage 2 zero padding.
+gdt_desc equ $ - 2
+gdt:
+    dw gdt - 16
+    db 0, 0, 0
+    db 0xF2, 0xCF
 
 _code_end:
 %assign code_size _code_end - $$
