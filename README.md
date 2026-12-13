@@ -1,7 +1,7 @@
 # sectorllm
 >  The world's smallest llama2 inference engine
 
-A complete Llama2 inference engine that fits in 764 bytes of x86 real mode assembly. 
+A complete Llama2 inference engine that fits in 762 bytes of x86 assembly (booting in real mode with an unreal-mode `GS` segment for the KV cache).
 It boots directly from disk, loads a quantized model, and generates text before any operating system loads.
 
 ![image](image.png)
@@ -10,15 +10,42 @@ It can run the [stories260K](https://huggingface.co/karpathy/tinyllamas/blob/mai
 
 ## Running
 ```
-./download.sh && python3 quantize.py && make run
+make run
+```
+
+## Testing
+```
+make test
+```
+
+The Makefile downloads and quantizes the model as needed before building
+`boot.img`.
+
+To include a short QEMU boot smoke test:
+```
+RUN_QEMU_SMOKE=1 make test
+```
+
+To capture VGA text memory and compare the generated text:
+```
+make final-text
+```
+
+The screenshot and smoke-test Make targets use `QEMU_ACCEL=kvm:tcg` by default,
+so QEMU uses KVM when available and falls back to TCG otherwise. Override this
+with `QEMU_ACCEL`, for example:
+```
+make SHORT=1 QEMU_ACCEL=tcg screenshot
+make QEMU_ACCEL=kvm:tcg screenshot
 ```
 
 ## How it works
+
 The boot sector loads the model data from disk into high memory, then runs a full transformer forward pass for each token.
 
-A python script (`quantize.py`) packs the model into a custom binary format designed for minimal decoding overhead, using quantification (int8) and lookup tables (for math functions).
+A python script (`quantize.py`) packs the model into a custom binary format designed for minimal decoding overhead. Weights are quantized to int8 with a global absmax scale and arranged in layer-interleaved execution order with `[scale, cols, rows]` headers and trailing paragraph-stride words, lookup tables for `exp` and `silu` are precomputed and embedded directly, the Q/K/V and gate/up weight matrices are fused so the assembly can issue a single matmul call rather than three, and each token's embedding is paired with its length-prefixed UTF-8 string in a fixed 17-paragraph slot.
 
-The CPU is switched into unreal mode so that the KV cache can fit in memory, previously it was quantized to int8 to minimize memory usage, but this was removed for maximum golfing.
+The CPU enters unreal mode (`GS` = 4 GB flat segment) so the unquantized 32-bit Q16.16 KV cache lives above 1 MB instead of being quantized to int8 at runtime.
 
 Sampling is done only via greedy argmax at the moment. There should be enough space for a fancier sampling technique, but the goal was to minimize space.
 

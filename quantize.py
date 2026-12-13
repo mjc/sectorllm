@@ -158,8 +158,6 @@ def main():
         for l in range(nl):
             write_rms(fout, rms_att[l], f"rms_att[{l}]")
             write_q8_layer(fout, wqkv_q[l], wqkv_s, dim + 2 * kvd, dim)
-            wo_seg = 0x2000 + fout.tell() // 16
-            print(f"    layer {l} wo @ seg=0x{wo_seg:04X} (hi=0x{wo_seg >> 8:02X})")
             write_q8_layer(fout, wo_q[l], wo_s, dim, dim)
             write_rms(fout, rms_ffn[l], f"rms_ffn[{l}]")
             write_q8_layer(fout, w13_q[l], w13_s, 2 * hidden, dim)
