@@ -542,6 +542,7 @@ forward:
 
     ; Compute attention scores, softmax and weight sum of V (inlined)
     mov di, R_XB
+    push di                     ; save R_XB for WO matmul after head loop
     xor ax, ax
     mov cl, DIM * 2
     rep stosw                   ; zero out R_XB
@@ -665,7 +666,7 @@ forward:
     ; Project attention output back to DIM + residual connection
     mov ax, W_WO_S
     mov cl, 0x10
-    mov di, R_XB
+    pop di                      ; restore R_XB
     mov bh, R_XB2 >> 8
     call do_matmul_vadd         ; R_X += w_wo * R_XB
 
