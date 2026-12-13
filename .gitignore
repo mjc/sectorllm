@@ -1,6 +1,7 @@
 *.c
 *.bin
 *.img
+# Added vs upstream: ignore verification artifacts, downloaded models, Python caches, and local devenv state.
 artifacts/
 models/
 __pycache__/

@@ -1,3 +1,5 @@
+# Added vs upstream: reproducible Nix devenv shell providing the build,
+# quantization, and headless QEMU verification toolchain.
 { pkgs, ... }:
 {
   packages = [
