@@ -417,11 +417,10 @@ rmsnorm:
     inc bp
 
     bsr ecx, ebp
-    neg cl
-    add cl, 48
+    inc cx
     shr cl, 1
-    xor eax, eax
-    bts eax, ecx
+    mov eax, 1 << 24
+    shr eax, cl
     mov cl, 5
 .nr:
     mov esi, eax
