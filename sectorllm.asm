@@ -339,10 +339,10 @@ vadd:
     loop .lp
     ret
 
-; Apply RoPE to Q and K in-place.
+; Apply RoPE to Q and K in-place, then fall through to quant_kv_cache.
 ; Rotates each consecutive pair (x0, x1) by the angle for its position,
 ; using precomputed interleaved (cos, sin) pairs in the frequency table.
-apply_rope:
+apply_rope_and_cache:
     mov di, R_QKV
     mov cl, HEADS + KV_HEADS
     imul si, [es:CUR_POS], 32   ; si = CUR_POS * 32 (8 bytes per pair * 4 pairs per head)
@@ -362,13 +362,13 @@ apply_rope:
 
     ; new_x0 = x0*cos - x1*sin
     mov eax, [si+4]             ; sin
-    call .term                  ; eax = x0*cos, edx = x1*sin, SI += 4
+    call rope_term              ; eax = x0*cos, edx = x1*sin, SI += 4
     sub eax, edx                ; new_x0
     stosd                       ; store new_x0, DI += 4
 
     ; new_x1 = x0*sin + x1*cos
     mov eax, [si-4]             ; cos
-    call .term                  ; eax = x0*sin, edx = x1*cos, SI += 4
+    call rope_term              ; eax = x0*sin, edx = x1*cos, SI += 4
     add eax, edx                ; new_x1
     stosd                       ; store new_x1, DI += 4
     loop .pair_loop
@@ -376,38 +376,10 @@ apply_rope:
     pop cx
     pop si
     loop .head_loop
-    ret
-
-; in EAX: freq for EBX, [SI]: freq for EBP (advanced by 4)
-; out EAX = EBP*[SI]>>16, EDX = EBX*EAX>>16
-.term:
-    imul ebx
-    call q16_shift
-    push eax
-    lodsd
-    call q16_mul_ebp
-    pop edx
-    ret
-
-
-
-; Set DS to a segmented address for KV cache access.
-; two entry points for different cache stride sizes.
-; in DX:  base segment
-; out DS: base + (CUR_LAYER * stride), clobbers AX
-set_seg_1024:
-    mov cl, 6
-    db 0x3D                     ; Nice!
-set_seg_128:
-    mov cl, 3
-.do_seg:
-    mov ax, [es:CUR_LAYER]
-    shl ax, cl                  ; ax = CUR_LAYER * stride
-    add ax, dx                  ; ax = base + layer offset
-    mov ds, ax                  ; DS = target segment
-    ret
+    ; fall through directly into quant_kv_cache!
 
 quant_kv_cache:
+    mov si, R_QKV + DIM*4
     mov ax, KC_SEG_END
     call .quant
     mov ax, VC_SEG_END
@@ -456,6 +428,33 @@ quant_cache:
     mov [bx], al                ; store quantized byte
     inc bx
     loop .q_lp
+    ret
+
+; in EAX: freq for EBX, [SI]: freq for EBP (advanced by 4)
+; out EAX = EBP*[SI]>>16, EDX = EBX*EAX>>16
+rope_term:
+    imul ebx
+    call q16_shift
+    push eax
+    lodsd
+    call q16_mul_ebp
+    pop edx
+    ret
+
+; Set DS to a segmented address for KV cache access.
+; two entry points for different cache stride sizes.
+; in DX:  base segment
+; out DS: base + (CUR_LAYER * stride), clobbers AX
+set_seg_1024:
+    mov cl, 6
+    db 0x3D                     ; Nice!
+set_seg_128:
+    mov cl, 3
+.do_seg:
+    mov ax, [es:CUR_LAYER]
+    shl ax, cl                  ; ax = CUR_LAYER * stride
+    add ax, dx                  ; ax = base + layer offset
+    mov ds, ax                  ; DS = target segment
     ret
 
 ; Compute the byte offset into the KV cache for a given token and KV head,
@@ -538,12 +537,8 @@ forward:
     call do_matmul              ; R_QKV = [Q | K | V] = w_wqkv * R_XB
 
 
-    ; Apply RoPE to Q and K
-    call apply_rope             ; rotate Q and K
-
-    ; Quantize and cache K and V for this position
-    mov si, R_QKV + DIM*4
-    call quant_kv_cache         ; KC/VC[layer][pos] = quantize(K/V)
+    ; Apply RoPE to Q and K, then quantize and cache K and V
+    call apply_rope_and_cache
 
     ; Compute attention scores, softmax and weight sum of V (inlined)
     mov di, R_XB
@@ -626,37 +621,29 @@ forward:
     pop eax                     ; restore max
     loop .s_exp
 
-    ; Divide each exp by sum
-    call di_ratt_pos_count
-.s_div:
-    mov eax, [es:di]
-    mul dword [fs:0]            ; edx:eax = exp value << 16 (exp_lut[0] == 65536)
-    div esi                     ; eax = exp / sum (FP16.16)
-    stosd                       ; store probability, DI += 4
-    loop .s_div
-
-    ; 3. Weighted sum of V
+    ; 3. Weighted sum of V (fused softmax division + V dequantization: a_scaled = exp_t * scale_vt / sum)
 .agg:
-    call di_ratt_pos_count      ; DI = R_ATT + t*4
+    call di_ratt_pos_count      ; DI = R_ATT + t*4, ESI = sum
 .v_loop:
     push cx
 
+    ; Dequantize & normalize: a_t = (exp_t << 16) / sum; a_scaled = (a_t * scale_vt) >> 16
+    mov dx, VS_SEG_END - (R_ATT >> 4)
+    call set_seg_128            ; DS = V scale cache - 0x80 (preserves ESI)
+    mov eax, [es:di]            ; exp_t
+    mul dword [fs:0]            ; edx:eax = exp_t << 16 (exp_lut[0] == 65536)
+    div esi                     ; eax = a_t (FP16.16)
+    imul dword [di]             ; edx:eax = a_t * scale_vt
+    call q16_shift              ; eax = a_scaled
+
     ; Load V vector for token t, KV head kvh = h/2; SI = &R_XB[h]
+    push esi                    ; save sum
+    push eax                    ; save a_scaled
     mov dx, VC_SEG_END - (R_ATT / 2)
     call call_set_seg_1024_jmp_get_kv_offset ; DS = V cache - 0x400, BX = 0x4000 + offset
+    pop edx                     ; edx = a_scaled
 
-    ; Dequantize V: multiply a_t by V scale for token t (DS:DI = VS[layer][t])
-    push ds
-    mov dx, VS_SEG_END - (R_ATT >> 4)
-    call set_seg_128            ; DS = V scale cache - 0x80 (clobbers AX)
-    mov eax, [es:di]            ; a_t = R_ATT[t]
-    imul dword [di]             ; multiply by scale_vt
-    pop ds                      ; restore DS = VC_SEG
-
-    call q16_shift              ; eax = a_scaled = a_t * scale_vt
-
-    ; Accumulate: R_XB[h] += a_scale * V[t] (SI is already &R_XB[h])
-    xchg edx, eax               ; edx = a_scaled
+    ; Accumulate: R_XB[h] += a_scaled * V[t] (SI is already &R_XB[h])
     mov cl, HEAD_DIM
 .v_mac:
     movsx eax, byte [bx]        ; eax = V[t][i] (int8)
@@ -666,6 +653,7 @@ forward:
     lodsd                       ; SI += 4, value is dead
     loop .v_mac
 
+    pop esi                     ; restore sum
     scasd                       ; DI += 4 (t++)
     pop cx
     loop .v_loop
