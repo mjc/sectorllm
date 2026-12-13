@@ -10,8 +10,8 @@
 ;; Written by: rdmsr
 ;;
 ;; Summary of architectural changes vs upstream (1,189 B across 3 sectors):
-;;   - Fits the entire engine into a single 512-byte boot sector (499 B code +
-;;     11 zero bytes including GDT base[31:24] + 0xAA55), eliminating Stage 2.
+;;   - Fits the entire engine into a single 512-byte boot sector (498 B code +
+;;     12 zero bytes including GDT base[31:24] + 0xAA55), eliminating Stage 2.
 ;;   - Switches arithmetic from Q16.16 fixed-point + exp/silu LUTs to hardware
 ;;     x87 float32/80-bit FPU (fsqrt RMSNorm, f2xm1/fscale exp for softmax & SiLU).
 ;;   - Replaces 15 real-mode segment constants with FS=0x1000 (freq_cis + combined
@@ -65,7 +65,7 @@ org 0x7c00
 
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; Boot sector (entire 499-byte engine; upstream Stage 2 at 0x7E00 removed)   ;;
+;; Boot sector (entire 498-byte engine; upstream Stage 2 at 0x7E00 removed)   ;;
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 entry:
     ; Changed vs upstream: dropped `cli`, `xor ax, ax`, segment zeroing, explicit
@@ -176,16 +176,16 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     mov si, di
     and si, 31                  ; (pair % 4) * 8 since R_Q=0x0200 is 32B-aligned
     fld dword [di]              ; x0
-    fld dword [fs:bx + si]      ; sin, x0
-    fmul st1, st0               ; sin, x0*sin
-    fmul dword [di + 4]         ; x1*sin, x0*sin
-    fld dword [fs:bx + si + 4]  ; cos, x1*sin, x0*sin
-    fld dword [di]              ; x0, cos, x1*sin, x0*sin
-    fmul st0, st1               ; x0*cos, cos, x1*sin, x0*sin
-    fsubrp st2, st0             ; cos, new_x0, x0*sin
-    fmul dword [di + 4]         ; x1*cos, new_x0, x0*sin
-    faddp st2, st0              ; new_x0, new_x1
-    call fstp_di                ; [di] = new_x0, DI += 4
+    fld dword [fs:bx + si + 4]  ; cos, x0
+    fld dword [fs:bx + si]      ; sin, cos, x0
+    fmul st2, st0               ; sin, cos, x0*sin
+    fmul dword [di + 4]         ; x1*sin, cos, x0*sin
+    fld dword [di]              ; x0, x1*sin, cos, x0*sin
+    fmul st0, st2               ; x0*cos, x1*sin, cos, x0*sin
+    fsubrp                      ; new_x0, cos, x0*sin
+    call fstp_di                ; [di] = new_x0, DI += 4 (now [di] is x1!)
+    fmul dword [di]             ; x1*cos, x0*sin
+    faddp                       ; new_x1
     call fstp_di                ; [di] = new_x1, DI += 4
     loop .rope_p
 

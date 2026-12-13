@@ -1,7 +1,7 @@
 # sectorllm
 >  The world's smallest llama2 inference engine
 
-A complete Llama2 inference engine that fits in a single 512-byte boot sector (499 bytes of x86/x87 assembly in 16-bit real mode with an unreal-mode `GS` segment).
+A complete Llama2 inference engine that fits in a single 512-byte boot sector (498 bytes of x86/x87 assembly in 16-bit real mode with an unreal-mode `GS` segment).
 It boots directly from disk, loads a quantized model, and generates text before any operating system loads.
 
 ![image](image.png)
