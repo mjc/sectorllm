@@ -32,10 +32,9 @@ org 0x7c00
 ; Scratch offsets in DS = ES = 0x9000
 %define R_X         0x0000      ; float32[64]
 %define R_XB        0x0100      ; float32[64]
-%define R_V         0x0200      ; V=0x0200, K=0x0280, Q=0x0300 (overlaps R_HB)
-%define R_Q         0x0300      ; float32[64]
+%define R_Q         0x0200      ; Q=0x0200, K=0x0300, V=0x0380 (overlaps R_HB)
+%define R_K         0x0300      ; K(128B) followed immediately by V(128B)
 %define R_HB        0x0200      ; float32[2*172]
-%define R_ATT       0x7FFC      ; float32[512] (0x7FFC positive for t=0, >=0x8000 negative for t>0!)
 %define KV_PTR      0x1000      ; dword KV layer base (0x05000000..0x01000000)
 %define CUR_POS     0x1004      ; word (physical 0x91004)
 
@@ -115,13 +114,14 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
 .layer:
     push esi                    ; save wo pointer
 
-    ; Single-loop backwards RoPE in-place on Q and K (0x03F8 down to 0x0280, 48 pairs)
+    ; Single-loop backwards RoPE in-place on Q and K (0x0378 down to 0x0200, 48 pairs)
+    add di, -128                ; DI: 0x0400 -> 0x0380 (skip V, walk K then Q)
     mov cl, (HEADS + KV_HEADS) * 4
     imul ebx, [CUR_POS], 32     ; dword [CUR_POS] has high word 0 -> EBX = CUR_POS * 32!
 .rope_p:
     sub di, 8
     mov si, di
-    and si, 31                  ; (pair % 4) * 8 since R_V=0x0200 is 32B-aligned
+    and si, 31                  ; (pair % 4) * 8 since R_Q=0x0200 is 32B-aligned
     fld dword [fs:bx + si]      ; sin
     fld dword [fs:bx + si + 4]  ; cos, sin
     fld dword [di]              ; x0, cos, sin
@@ -138,10 +138,10 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     fstp dword [di + 4]
     loop .rope_p
 
-    ; Cache V and K (256B contiguous [V(128B), K(128B)] at KV_PTR + pos*256)
+    ; Cache K and V (256B contiguous [K(128B), V(128B)] at KV_PTR + pos*256)
     shl ebx, 3                  ; CUR_POS * 256 (EBX high word already 0 from RoPE!)
     add ebx, [KV_PTR]
-    mov si, R_V                 ; R_V followed immediately by R_K
+    mov si, R_K                 ; R_K followed immediately by R_V
     mov ch, 1                   ; CX = 256 bytes (CL == 0 after loop .rope_p)
 .cache:
     lodsb
@@ -149,57 +149,57 @@ c_dim equ $ - 2                 ; literal word 0x0040 = 64 = DIM!
     inc bx                      ; aligned to 256B slot so BX never wraps mid-slot
     loop .cache
 
-    ; Multi-head attention (R_XB overwritten on t=0 via R_ATT=0x7FFC sign check!)
+    ; Single-pass multi-head attention (no R_ATT buffer!)
     mov bp, HEADS - 1           ; h = 7..0
 .att_h:
-    ; 1. Fused QK dot + /sqrt(8) + exp + sum (no max pass needed in x87!)
     fldz                        ; st0 = sum = 0
-    call set_att_dx             ; DI = R_ATT, DX = CUR_POS + 1
+    xor dx, dx                  ; t = 0..CUR_POS
     mov esi, [KV_PTR]
     imul ax, bp, 16
     and al, 0xE0                ; (bp >> 1) * 32
-    xchg ax, si                 ; ESI = &V[l][0][kvh] (low 16 of KV_PTR is 0!)
-    push esi                    ; save &V[l][0][kvh] for V loop
-    sub si, -128                ; &K[l][0][kvh] = &V[l][0][kvh] + 128 (never wraps!)
-.qk_t:
-    mov bh, R_Q >> 8            ; BX = &Q[h], CL = HEAD_DIM (from set_att_dx / next_kv_t)
+    xchg ax, si                 ; ESI = &K[l][0][kvh] (low 16 of KV_PTR is 0!)
+    call att_bx_cx              ; BX = &R_XB[h], CL = HEAD_DIM
+.att_t:
+    inc bh                      ; BX = &Q[h] (R_Q = 0x0200, R_XB = 0x0100!)
     fldz                        ; dot, sum
 .qk_d:
     call fld_gs_fmul_bx_add
     loop .qk_d
     fmul dword [cs:c_inv_sqrt8]
-    call f_exp                  ; exp(score), sum
-    fadd st1, st0               ; sum += exp
-    fstp dword [di]             ; R_ATT[t] = exp
-    call next_kv_t
-    jnz .qk_t
-
-    ; 2. Fused softmax div + weighted sum of V
-    pop esi                     ; &V[l][0][kvh]
-    call set_att_dx
-.v_t:
-    fld dword [di]
-    fdiv st0, st1               ; prob, sum (BX = &R_XB[h], CL = HEAD_DIM from att_tail!)
+    call f_exp                  ; w = exp(score), sum
+    fadd st1, st0               ; sum += w
+    call next_kv_bx_cx          ; ESI += 96 -> &V[l][t][kvh]; BX = &R_XB[h], CL = 8
 .v_mac:
     call fld_gs_esi
     fmul st0, st1
-    test di, di                 ; DI == 0x7FFC (SF=0) on t=0, >= 0x8000 (SF=1) on t>0!
-    jns .v_st
+    test dx, dx                 ; overwrite R_XB[h] on t=0, accumulate on t>0
+    jz .v_st
     fadd dword [bx]
 .v_st:
     fstp dword [bx]
     add bx, 4
     loop .v_mac
-    fstp st0                    ; pop prob
-    call next_kv_t
-    jnz .v_t
+    fstp st0                    ; pop w
+    call next_kv_bx_cx          ; ESI += 96 -> &K[l][t+1][kvh]; BX = &R_XB[h], CL = 8
+    inc dx
+    cmp dx, [CUR_POS]
+    jbe .att_t
+
+    ; Normalize R_XB[h][0..7] by sum (BX = &R_XB[h], CL = 8 already!)
+.v_div:
+    fld dword [bx]
+    fdiv st0, st1
+    fstp dword [bx]
+    add bx, 4
+    loop .v_div
     fstp st0                    ; pop sum
 
     dec bp
     jns .att_h
 
-    ; WO + residual -> R_X, then FFN RMSNorm + W13 -> R_HB (BX = 0x0100 = R_XB from att_tail!)
+    ; WO + residual -> R_X, then FFN RMSNorm + W13 -> R_HB
     pop esi                     ; wo[l]
+    xor bl, bl                  ; BX: 0x0120 -> 0x0100 = R_XB!
     call matmul_rx_and_norm     ; R_X += wo * R_XB; R_HB = w13 * rmsnorm(R_X); BX = R_XB, ESI = w2[l]
 
     ; SiLU gating (BX: 0x0100 -> 0x0200 = R_HB, preserved for W2!)
@@ -301,20 +301,12 @@ matmul:
     fstp st0
     ret
 
-set_att_dx:
-    mov di, R_ATT
-    mov dx, [CUR_POS]
-    inc dx
-    inc dx
-    jmp short att_tail
-next_kv_t:
-    add esi, 256 - 32
-    scasd
-att_tail:
+next_kv_bx_cx:
+    add esi, 96
+att_bx_cx:
     imul bx, bp, 32
     inc bh                      ; BX = R_XB + bp * 32
     mov cl, HEAD_DIM
-    dec dx
     ret
 
 f_exp:
@@ -331,6 +323,14 @@ f_exp:
     fstp st1
     ret
 
+fld_gs_fmul_bx_add:
+    call fld_gs_esi
+fmul_bx_add:
+    fmul dword [bx]
+    add bx, 4
+    faddp
+    ret
+
 c_inv_sqrt8:
     dd 0x3eb504f3               ; 1 / sqrt(8)
 
@@ -343,14 +343,6 @@ dw 0xAA55
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Stage 2                                                                    ;;
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-
-fld_gs_fmul_bx_add:
-    call fld_gs_esi
-fmul_bx_add:
-    fmul dword [bx]
-    add bx, 4
-    faddp
-    ret
 
 fld_gs_esi:
     fld dword [gs:esi]

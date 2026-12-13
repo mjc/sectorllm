@@ -66,7 +66,7 @@ def main():
         sin       = load_w(fin, seq * (hd // 2))
 
     emb_q,  emb_s  = quantize_q8(token_emb)
-    wqkv_q, wqkv_s = quantize_q8(np.concatenate([wv, wk, wq], axis=1))
+    wqkv_q, wqkv_s = quantize_q8(np.concatenate([wq, wk, wv], axis=1))
     wo_q,   wo_s   = quantize_q8(wo)
     w13_q,  w13_s  = quantize_q8(np.concatenate([w1, w3], axis=1))
     w2_q,   w2_s   = quantize_q8(w2)
